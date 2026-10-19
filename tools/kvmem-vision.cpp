@@ -157,7 +157,9 @@ bool kvmem_prompt::media_ready(size_t begin) const {
 
 void kvmem_vision::prepare(kvmem_prompt & prompt, size_t begin,
                            const std::function<bool()> & cancelled) {
-    constexpr size_t limit = 128ull*1024*1024;
+    // Video chunks (temporal-merged frames) are far larger than a single image,
+    // so the budget is sized for video workloads, not lone images.
+    constexpr size_t limit = 768ull*1024*1024;
     std::unique_lock<std::timed_mutex> preparation(preparation_mu_, std::defer_lock);
     while (!preparation.try_lock_for(std::chrono::milliseconds(50))) {
         if (cancelled && cancelled()) throw std::runtime_error("media preparation cancelled");
@@ -169,24 +171,29 @@ void kvmem_vision::prepare(kvmem_prompt & prompt, size_t begin,
     for (const auto & range : ranges) {
         if (range.second <= begin && !prompt.embeddings_.count(range.first)) continue;
         const auto * chunk = prompt.chunk(range.first);
-        if (!distinct.insert(mtmd_input_chunk_get_id(chunk)).second) continue;
+        const std::string scan_id = mtmd_input_chunk_get_id(chunk);
+        // empty-ID chunks must each be accounted for; they cannot dedup by ID
+        if (!scan_id.empty() && !distinct.insert(scan_id).second) continue;
         const size_t tokens = mtmd_input_chunk_get_n_tokens(chunk);
         if (tokens > limit / (sizeof(float)*(size_t)n_embd_)) {
-            throw std::invalid_argument("image embeddings exceed 128 MiB; reduce --image-max-tokens");
+            throw std::invalid_argument("media embeddings exceed 768 MiB; reduce --video-fps or video length");
         }
         requested += tokens*(size_t)n_embd_*sizeof(float);
-        if (requested > limit) throw std::invalid_argument("prepared media exceeds 128 MiB; reduce image count or tokens");
+        if (requested > limit) throw std::invalid_argument("prepared media exceeds 768 MiB; reduce image count or video length");
     }
     for (const auto & range : ranges) {
         if (range.second <= begin || prompt.embeddings_.count(range.first)) continue;
         if (cancelled && cancelled()) throw std::runtime_error("media preparation cancelled");
         const auto * chunk = prompt.chunk(range.first);
         const std::string id = mtmd_input_chunk_get_id(chunk);
-        auto it = cache_.find(id);
+        // Chunks without an ID cannot be cached: all of them would collide on
+        // one key and reuse the first chunk's embeddings.
+        const bool cacheable = !id.empty();
+        auto it = cacheable ? cache_.find(id) : cache_.end();
         if (it == cache_.end()) {
             const size_t count = mtmd_input_chunk_get_n_tokens(chunk)*(size_t)n_embd_;
             const size_t bytes = count*sizeof(float);
-            while (accounting_->bytes.load() + bytes > limit) {
+            while (cacheable && accounting_->bytes.load() + bytes > limit) {
                 auto victim = cache_.end();
                 for (auto candidate = cache_.begin(); candidate != cache_.end(); ++candidate) {
                     if (candidate->second.embd.use_count() == 1 &&
@@ -214,8 +221,14 @@ void kvmem_vision::prepare(kvmem_prompt & prompt, size_t begin,
                 accounting->bytes -= bytes;
                 accounting->changed.notify_all();
             });
-            it = cache_.emplace(id, entry{std::move(embedding), 0}).first;
-            cache_bytes_ += bytes;
+            if (cacheable) {
+                it = cache_.emplace(id, entry{std::move(embedding), 0}).first;
+                cache_bytes_ += bytes;
+            } else {
+                // not cached: hand this chunk's embeddings to the prompt only
+                prompt.embeddings_[range.first] = std::move(embedding);
+                continue;
+            }
         }
         it->second.used = ++clock_;
         prompt.embeddings_[range.first] = it->second.embd;
