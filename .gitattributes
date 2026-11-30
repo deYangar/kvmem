@@ -2,3 +2,5 @@ scripts/*.sh text eol=lf
 scripts/rocm/*.sh text eol=lf
 patches/cuda-graph-reactivation.patch text eol=lf
 backends/patches/*.patch -text -whitespace
+scripts/windows/one-click/*.cmd text eol=crlf 
+
