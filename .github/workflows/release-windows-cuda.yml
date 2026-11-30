@@ -35,6 +35,11 @@ jobs:
       CUDA_VER: 13.2.86
       CUDA_ROOT: ${{ github.workspace }}\cuda-toolkit
     steps:
+      # The runner's default core.autocrlf would materialize the submodule with CRLF
+      # and the LF integration patch would no longer apply.
+      - name: Keep LF line endings in the working tree
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
         with:
           submodules: recursive
