@@ -1,4 +1,4 @@
-{
+﻿{
   "layout": "git-submodules-with-patches",
   "llamacpp": {
     "path": "backends/llamacpp",
@@ -7,8 +7,8 @@
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "KVMem integration is maintained in the versioned patch; the submodule remains pinned to base_commit",
     "patch": "backends/patches/llamacpp-kvmem.patch",
-    "patch_sha256": "6004bd7d148f1a4eb10ed816be81228fdff5d9686bac90374f55c2f4bc2494b5",
-    "patched_tree": "b190e67570206f5f1aa8c2adbc1cb05c914d9354"
+    "patch_sha256": "43b8fc092036ac21f3a9edfb5498dd0cdc3935dc4a79ba675d7738dc420b5586",
+    "patched_tree": "0e75025566518a47777b864b48a1a902b16a46d8"
   },
   "ninfer": {
     "path": "backends/ninfer",
