@@ -37,8 +37,9 @@ tasklist /fi "imagename eq llama-kvmem-server.exe" | find /i "llama-kvmem-server
   goto :fail
 )
 
-rem Hybrid KV: keep the newest 65536 positions in VRAM, quantize the draft KV to q4_0
-rem so it stays in VRAM entirely, and use the vector kernel for the 6-token verification batch.
+rem Hybrid KV: keep the newest 65536 positions in VRAM and quantize the draft KV to
+rem q4_0 so it stays in VRAM entirely. No GGML_CUDA_FA_VEC_MAX_Q: at draft length 5
+rem the vector kernel measured 16-22% slower than the MMA path at 100K/241K (plan 2.2).
 rem If VRAM runs out on this machine, the tested fallback is:
 rem   set "LLAMA_KV_HYBRID_KEEP=32768"
 rem   set "LLAMA_KV_HYBRID_DRAFT_KEEP=196608"
@@ -47,7 +48,6 @@ set "CUDA_VISIBLE_DEVICES=0"
 set "CUDA_DEVICE_ORDER=PCI_BUS_ID"
 set "LLAMA_KV_HYBRID_KEEP=65536"
 set "LLAMA_KV_HYBRID_DRAFT_KEEP="
-set "GGML_CUDA_FA_VEC_MAX_Q=6"
 
 set "MM="
 if not "%KVMEM_MMPROJ%"=="" set "MM=--mmproj %KVMEM_MMPROJ% "
