@@ -1,0 +1,165 @@
+name: Windows CUDA release build
+
+# Build the Windows x64 CUDA runtime package on a tag push and publish it as a release.
+# One package covers every CUDA-capable GeForce since Turing: build.ps1 keeps GGML_NATIVE
+# off and compiles the default architecture list 75-real;80-real;86-real;89-real;90-real;120a-real.
+# The runner has no GPU: a green build proves the code compiles and the host-side tests pass;
+# GPU runtime validation happens separately on real hardware (see the release notes).
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      cuda_architectures:
+        description: 'Extra CMake CUDA architectures, e.g. 120a-real;130a-real (virtual PTX entries welcome)'
+        required: false
+        default: ''
+      tag_for_release:
+        description: 'Release tag when triggered manually, e.g. v0.18.1'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-cuda-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows-cuda:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    env:
+      CUDA_VER: 13.2.86
+      CUDA_ROOT: ${{ github.workspace }}\cuda-toolkit
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Prepare the pinned llama.cpp integration
+        run: |
+          python scripts/prepare-backends.py --backend llamacpp
+          python scripts/prepare-backends.py --backend llamacpp --check
+
+      - name: Install CUDA ${{ env.CUDA_VER }} from the NVIDIA redistrib manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $components = @('cuda_nvcc', 'cuda_cudart', 'cuda_cccl', 'cuda_crt', 'cuda_cuobjdump',
+                          'cuda_nvdisasm', 'cuda_nvvm', 'libnvfatbin', 'libnvjitlink',
+                          'cuda_culibos', 'libcublas')
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $json = "$base/redistrib_${env:CUDA_VER}.json"
+          Invoke-WebRequest -Uri $json -OutFile redistrib.json
+          $manifest = Get-Content -Raw redistrib.json | ConvertFrom-Json
+          New-Item -ItemType Directory -Path $env:CUDA_ROOT -Force | Out-Null
+          foreach ($name in $components) {
+            $entry = $manifest.$name
+            if (!$entry) { throw "redistrib manifest has no component $name" }
+            $rel = $entry.'windows-x86_64'.relative_path
+            if (!$rel) { throw "component $name has no windows-x86_64 archive" }
+            $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+            Write-Host "fetching $rel"
+            Invoke-WebRequest -Uri "$base/$rel" -OutFile $zip
+            Expand-Archive -LiteralPath $zip -DestinationPath $env:CUDA_ROOT -Force
+            Remove-Item -LiteralPath $zip
+          }
+          if (!(Test-Path "$env:CUDA_ROOT/bin/nvcc.exe")) { throw 'nvcc is missing after extraction' }
+          & "$env:CUDA_ROOT/bin/nvcc.exe" --version
+
+      - name: Build with scripts/windows/build.ps1
+        shell: pwsh
+        run: |
+          $args = @('-SourceDir', $env:GITHUB_WORKSPACE, '-BuildDir', "$env:GITHUB_WORKSPACE\build-win",
+                    '-CudaPath', $env:CUDA_ROOT, '-Jobs', '4')
+          $extra = '${{ github.event.inputs.cuda_architectures }}'.Trim()
+          if ($extra) { $args += @('-CudaArchitectures', $extra) }
+          & scripts/windows/build.ps1 @args
+
+      - name: Create the source manifest and archive
+        shell: python
+        run: |
+          import hashlib, json, subprocess, tarfile
+          from pathlib import Path
+          root = Path.cwd()
+          def sha_bytes(data):
+              return hashlib.sha256(data).hexdigest()
+          versions = json.loads((root / 'backends/versions.json').read_text(encoding='utf-8'))
+          commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          manifest = dict(base_commit=commit, llama_commit=versions['llamacpp']['base_commit'],
+                          backends=versions, files={})
+          name = 'kvmem-windows-source'
+          with tarfile.open(f'{name}.tar.gz', 'x:gz') as target:
+              for path in sorted(p for p in root.rglob('*') if p.is_file()):
+                  rel = path.relative_to(root).as_posix()
+                  top = rel.split('/', 1)[0]
+                  if top in ('.git', 'build-win', 'dist') or rel == 'SOURCE-MANIFEST.json':
+                      continue
+                  data = path.read_bytes()
+                  manifest['files'][rel] = sha_bytes(data)
+                  info = tarfile.TarInfo(f'{name}/{rel}')
+                  info.size = len(data)
+                  target.addfile(info, __import__('io').BytesIO(data))
+              data = (json.dumps(manifest, indent=2) + '\n').encode()
+              info = tarfile.TarInfo(f'{name}/SOURCE-MANIFEST.json')
+              info.size = len(data)
+              target.addfile(info, __import__('io').BytesIO(data))
+          (root / 'SOURCE-MANIFEST.json').write_bytes(data)
+          import hashlib as h
+          digest = h.sha256()
+          with open(f'{name}.tar.gz', 'rb') as f:
+              for chunk in iter(lambda: f.read(1 << 22), b''):
+                  digest.update(chunk)
+          Path(f'{name}.tar.gz.sha256').write_text(f'{digest.hexdigest()}  {name}.tar.gz\n')
+          print('source archive ready:', name)
+
+      - name: Package with scripts/windows/package.ps1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # package.ps1 needs dumpbin from an x64 VS developer environment.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') { throw 'x64 developer environment required' }
+          $license = Get-ChildItem -LiteralPath $env:CUDA_ROOT -Recurse -Filter 'LICENSE.txt' |
+                     Where-Object { $_.FullName -match 'cuda_cudart' } | Select-Object -First 1
+          $tag = '${{ github.event.inputs.tag_for_release }}'
+          if (!$tag) { $tag = '${{ github.ref_name }}' }
+          $out = "$env:GITHUB_WORKSPACE\dist\kvmem-$($tag.TrimStart('v'))-windows-x64-cuda"
+          New-Item -ItemType Directory -Path (Split-Path $out) -Force | Out-Null
+          & scripts/windows/package.ps1 -SourceDir $env:GITHUB_WORKSPACE -BuildDir "$env:GITHUB_WORKSPACE\build-win" `
+              -SourceManifest "$env:GITHUB_WORKSPACE\SOURCE-MANIFEST.json" `
+              -SourceArchive "$env:GITHUB_WORKSPACE\kvmem-windows-source.tar.gz" `
+              -OutputDir $out -CudaPath $env:CUDA_ROOT -CudaLicense $license.FullName
+          Copy-Item "$env:GITHUB_WORKSPACE\kvmem-windows-source.tar.gz" (Split-Path $out)
+          Copy-Item "$env:GITHUB_WORKSPACE\kvmem-windows-source.tar.gz.sha256" (Split-Path $out)
+          Copy-Item scripts/windows/one-click/Start-16G.cmd $out
+          Copy-Item scripts/windows/one-click/Start-24G.cmd $out
+          Write-Host "package at $out"
+
+      - name: Publish the release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ github.event.inputs.tag_for_release }}'
+          if (!$tag) { $tag = '${{ github.ref_name }}' }
+          $zip = Get-ChildItem dist -Filter '*.zip' | Select-Object -First 1
+          if (!$zip) { throw 'no package zip found' }
+          gh release create $tag $zip.FullName "$($zip.FullName).sha256" `
+            (Join-Path (Split-Path $zip.FullName) 'kvmem-windows-source.tar.gz') `
+            (Join-Path (Split-Path $zip.FullName) 'kvmem-windows-source.tar.gz.sha256') `
+            (Join-Path $zip.FullName 'Start-16G.cmd') `
+            (Join-Path $zip.FullName 'Start-24G.cmd') `
+            --title "KVMem $tag - Windows x64 CUDA" `
+            --notes "Automated build of tag $tag. See docs/long-context-vram-16g-24g-plan-20261130.md for the 16G/24G long-context configurations; Start-16G.cmd and Start-24G.cmd sit in the package root and in the release assets. The CI runner has no GPU: run the quality probes from the plan on real hardware before trusting the speed numbers."
+        env:
+          GH_TOKEN: ${{ github.token }}
