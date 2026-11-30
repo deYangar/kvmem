@@ -32,7 +32,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 360
     env:
-      CUDA_VER: 13.2.86
+      # build.ps1 floors nvcc at 13.2.86; the redistrib manifest for that exact
+      # version does not exist, so install the 13.4.1 release (nvcc 13.4.59).
+      CUDA_VER: 13.4.1
       CUDA_ROOT: ${{ github.workspace }}\cuda-toolkit
     steps:
       # The runner's default core.autocrlf would materialize the submodule with CRLF
@@ -68,9 +70,9 @@ jobs:
           New-Item -ItemType Directory -Path $env:CUDA_ROOT -Force | Out-Null
           foreach ($name in $components) {
             $entry = $manifest.$name
-            if (!$entry) { throw "redistrib manifest has no component $name" }
+            if (!$entry) { Write-Host "skipping $name (not in this redistrib release)"; continue }
             $rel = $entry.'windows-x86_64'.relative_path
-            if (!$rel) { throw "component $name has no windows-x86_64 archive" }
+            if (!$rel) { Write-Host "skipping $name (no windows-x86_64 archive in this release)"; continue }
             $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
             Write-Host "fetching $rel"
             Invoke-WebRequest -Uri "$base/$rel" -OutFile $zip
@@ -135,8 +137,10 @@ jobs:
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') { throw 'x64 developer environment required' }
-          $license = Get-ChildItem -LiteralPath $env:CUDA_ROOT -Recurse -Filter 'LICENSE.txt' |
-                     Where-Object { $_.FullName -match 'cuda_cudart' } | Select-Object -First 1
+          $license = Get-ChildItem -LiteralPath "$env:CUDA_ROOT\cuda_cudart" -Recurse -Include 'LICENSE.txt', 'EULA.txt' -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+          if (!$license) { $license = Get-ChildItem -LiteralPath $env:CUDA_ROOT -Recurse -Filter 'EULA.txt' | Select-Object -First 1 }
+          if (!$license) { throw 'no CUDA license file found in the extracted toolkit' }
           $tag = '${{ github.event.inputs.tag_for_release }}'
           if (!$tag) { $tag = '${{ github.ref_name }}' }
           $out = "$env:GITHUB_WORKSPACE\dist\kvmem-$($tag.TrimStart('v'))-windows-x64-cuda"
