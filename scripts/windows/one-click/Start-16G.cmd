@@ -2,9 +2,14 @@
 rem Start-16G.cmd - one-click launch of the KVMem server, 16 GB configuration.
 rem
 rem Hybrid KV long context (plan docs/long-context-vram-16g-24g-plan-20261130.md, section 4.2):
-rem the full 256K window stays visible; the newest 65536 positions plus the frontier unit
-rem sit in VRAM (about 15.7 GiB for the process), the rest is read over PCIe from RAM.
-rem Short conversations run at full speed; the process stays under the 15,900 MiB budget.
+rem the full 256K window stays visible; the newest 32768 positions plus the frontier unit
+rem sit in VRAM and the MTP draft cache keeps its newest 196608 positions there, everything
+rem else is read over PCIe from RAM. Measured process peak 15,709 MiB (cap 15,900).
+rem Short conversations run at full speed.
+rem
+rem Verified 2026-11-30: the target (keep=65536, draft q4_0) and transitional (keep=32768,
+rem draft q8_0) candidates measured 16.4-16.9 GiB - over the 15,900 MiB budget on real
+rem hardware, so this fallback variant is what ships, with draft length 5.
 rem
 rem Model lookup: the KVMEM_MODEL and KVMEM_MMPROJ environment variables win; otherwise a
 rem start-local.cmd next to this script may set them; otherwise models\ next to this script.
@@ -37,17 +42,14 @@ tasklist /fi "imagename eq llama-kvmem-server.exe" | find /i "llama-kvmem-server
   goto :fail
 )
 
-rem Hybrid KV: keep the newest 65536 positions in VRAM and quantize the draft KV to
-rem q4_0 so it stays in VRAM entirely. No GGML_CUDA_FA_VEC_MAX_Q: at draft length 5
-rem the vector kernel measured 16-22% slower than the MMA path at 100K/241K (plan 2.2).
-rem If VRAM runs out on this machine, the tested fallback is:
-rem   set "LLAMA_KV_HYBRID_KEEP=32768"
-rem   set "LLAMA_KV_HYBRID_DRAFT_KEEP=196608"
-rem   (and remove the --spec-kv-dtype q4_0 below) - measured peak 15,607 MiB.
+rem Hybrid KV: the newest 32768 positions and the frontier unit in VRAM, the draft
+rem cache keeps its newest 196608 positions in VRAM and stays f16. No
+rem GGML_CUDA_FA_VEC_MAX_Q: at draft length 5 the vector kernel measured 16-22%
+rem slower than the MMA path at 100K/241K (plan 2.2 verification).
 set "CUDA_VISIBLE_DEVICES=0"
 set "CUDA_DEVICE_ORDER=PCI_BUS_ID"
-set "LLAMA_KV_HYBRID_KEEP=65536"
-set "LLAMA_KV_HYBRID_DRAFT_KEEP="
+set "LLAMA_KV_HYBRID_KEEP=32768"
+set "LLAMA_KV_HYBRID_DRAFT_KEEP=196608"
 
 set "MM="
 if not "%KVMEM_MMPROJ%"=="" set "MM=--mmproj %KVMEM_MMPROJ% "
@@ -56,7 +58,7 @@ echo [Start-16G] starting server on port %KVMEM_PORT% ...
 "%EXE%" -m "%KVMEM_MODEL%" %MM%--no-mmproj-offload --host 127.0.0.1 --port %KVMEM_PORT% ^
  -c 262144 -n 16384 -b 512 -ub 512 --kvmem-budget 245760 --kvmem-gen-reserve 16384 ^
  --kvmem-block-tokens 128 --kvmem-query-policy user -ctk q4_0 -ctv q4_0 ^
- --spec-type draft-mtp --spec-draft-n-max 5 --spec-draft-p-min 0.3 --spec-kv-dtype q4_0 ^
+ --spec-type draft-mtp --spec-draft-n-max 5 --spec-draft-p-min 0.3 ^
  --enable-thinking --reasoning-budget 4096 --kvmem-method recency --kvmem-sink-tokens 28672 ^
  %KVMEM_EXTRA%
 goto :eof
