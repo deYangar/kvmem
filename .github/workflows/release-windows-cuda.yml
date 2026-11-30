@@ -102,11 +102,12 @@ jobs:
       - name: Build with scripts/windows/build.ps1
         shell: pwsh
         run: |
-          $args = @('-SourceDir', $env:GITHUB_WORKSPACE, '-BuildDir', "$env:GITHUB_WORKSPACE\build-win",
-                    '-CudaPath', $env:CUDA_ROOT, '-Jobs', '4')
+          # $args is a reserved automatic variable in PowerShell; use a plain name.
+          $buildArgs = @('-SourceDir', $env:GITHUB_WORKSPACE, '-BuildDir', "$env:GITHUB_WORKSPACE\build-win",
+                         '-CudaPath', $env:CUDA_ROOT, '-Jobs', '4')
           $extra = '${{ github.event.inputs.cuda_architectures }}'.Trim()
-          if ($extra) { $args += @('-CudaArchitectures', $extra) }
-          & scripts/windows/build.ps1 @args
+          if ($extra) { $buildArgs += @('-CudaArchitectures', $extra) }
+          & scripts/windows/build.ps1 @buildArgs
 
       - name: Create the source manifest and archive
         shell: python
