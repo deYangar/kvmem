@@ -183,6 +183,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $tag = '${{ github.event.inputs.tag_for_release }}'
           if (!$tag) { $tag = '${{ github.ref_name }}' }
+          # a re-tagged rebuild replaces the previous release for this tag (the tag itself stays)
+          gh release view $tag --repo $env:GITHUB_REPOSITORY >$null 2>&1
+          if ($LASTEXITCODE -eq 0) { gh release delete $tag --repo $env:GITHUB_REPOSITORY --yes }
           $zip = Get-ChildItem dist -Filter '*.zip' | Select-Object -First 1
           if (!$zip) { throw 'no package zip found' }
           gh release create $tag $zip.FullName "$($zip.FullName).sha256" `
