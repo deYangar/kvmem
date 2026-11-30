@@ -89,18 +89,11 @@ jobs:
               $crtLic = Get-ChildItem -LiteralPath $srcRoot -Filter 'LICENSE*' -File | Select-Object -First 1
               if ($crtLic) { Copy-Item -LiteralPath $crtLic.FullName "$env:RUNNER_TEMP\cuda-license.txt" }
             }
-            foreach ($child in Get-ChildItem -LiteralPath $srcRoot -Force) {
-              $dest = Join-Path $env:CUDA_ROOT $child.Name
-              if (!(Test-Path -LiteralPath $dest)) {
-                Move-Item -LiteralPath $child.FullName -Destination $env:CUDA_ROOT -Force
-              } elseif ($child.PSIsContainer) {
-                foreach ($inner in Get-ChildItem -LiteralPath $child.FullName -Force) {
-                  Move-Item -LiteralPath $inner.FullName -Destination $dest -Force
-                }
-              } else {
-                Copy-Item -LiteralPath $child.FullName -Destination $dest -Force
-              }
-            }
+            # robocopy merges the component tree into the toolkit root (bin\x64\ and
+            # friends exist in several components; /E never deletes)
+            robocopy $srcRoot $env:CUDA_ROOT /E /NFL /NDL /NJH /NJS /NP | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $name (exit $LASTEXITCODE)" }
+            Remove-Item -LiteralPath $stage -Recurse -Force
             Remove-Item -LiteralPath $zip
           }
           if (!(Test-Path "$env:CUDA_ROOT/bin/nvcc.exe")) { throw 'nvcc is missing after extraction' }
