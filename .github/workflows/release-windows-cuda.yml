@@ -68,6 +68,7 @@ jobs:
           Invoke-WebRequest -Uri $json -OutFile redistrib.json
           $manifest = Get-Content -Raw redistrib.json | ConvertFrom-Json
           New-Item -ItemType Directory -Path $env:CUDA_ROOT -Force | Out-Null
+          $stage = Join-Path $env:RUNNER_TEMP 'cuda-stage'
           foreach ($name in $components) {
             $entry = $manifest.$name
             if (!$entry) { Write-Host "skipping $name (not in this redistrib release)"; continue }
@@ -76,7 +77,30 @@ jobs:
             $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
             Write-Host "fetching $rel"
             Invoke-WebRequest -Uri "$base/$rel" -OutFile $zip
-            Expand-Archive -LiteralPath $zip -DestinationPath $env:CUDA_ROOT -Force
+            # component archives carry one top-level folder named after the component;
+            # merge its contents (bin\, lib\, ...) into a single toolkit root
+            if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+            Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
+            $top = Get-ChildItem -LiteralPath $stage -Force
+            $srcRoot = if ($top.Count -eq 1 -and $top[0].PSIsContainer) { $top[0].FullName } else { $stage }
+            if ($name -eq 'cuda_cudart') {
+              # each component's LICENSE would overwrite the others in the merged root;
+              # keep the cudart one aside for package.ps1 before the merge
+              $crtLic = Get-ChildItem -LiteralPath $srcRoot -Filter 'LICENSE*' -File | Select-Object -First 1
+              if ($crtLic) { Copy-Item -LiteralPath $crtLic.FullName "$env:RUNNER_TEMP\cuda-license.txt" }
+            }
+            foreach ($child in Get-ChildItem -LiteralPath $srcRoot -Force) {
+              $dest = Join-Path $env:CUDA_ROOT $child.Name
+              if (!(Test-Path -LiteralPath $dest)) {
+                Move-Item -LiteralPath $child.FullName -Destination $env:CUDA_ROOT -Force
+              } elseif ($child.PSIsContainer) {
+                foreach ($inner in Get-ChildItem -LiteralPath $child.FullName -Force) {
+                  Move-Item -LiteralPath $inner.FullName -Destination $dest -Force
+                }
+              } else {
+                Copy-Item -LiteralPath $child.FullName -Destination $dest -Force
+              }
+            }
             Remove-Item -LiteralPath $zip
           }
           if (!(Test-Path "$env:CUDA_ROOT/bin/nvcc.exe")) { throw 'nvcc is missing after extraction' }
@@ -137,10 +161,8 @@ jobs:
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') { throw 'x64 developer environment required' }
-          $license = Get-ChildItem -LiteralPath "$env:CUDA_ROOT\cuda_cudart" -Recurse -Include 'LICENSE.txt', 'EULA.txt' -ErrorAction SilentlyContinue |
-                     Select-Object -First 1
-          if (!$license) { $license = Get-ChildItem -LiteralPath $env:CUDA_ROOT -Recurse -Filter 'EULA.txt' | Select-Object -First 1 }
-          if (!$license) { throw 'no CUDA license file found in the extracted toolkit' }
+          $license = "$env:RUNNER_TEMP\cuda-license.txt"
+          if (!(Test-Path -LiteralPath $license)) { throw 'the cudart license was not captured during the CUDA install' }
           $tag = '${{ github.event.inputs.tag_for_release }}'
           if (!$tag) { $tag = '${{ github.ref_name }}' }
           $out = "$env:GITHUB_WORKSPACE\dist\kvmem-$($tag.TrimStart('v'))-windows-x64-cuda"
