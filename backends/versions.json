@@ -1,4 +1,4 @@
-﻿{
+{
   "layout": "git-submodules-with-patches",
   "llamacpp": {
     "path": "backends/llamacpp",
