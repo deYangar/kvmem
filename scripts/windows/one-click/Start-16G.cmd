@@ -10,6 +10,8 @@ rem
 rem Verified 2026-11-30: the target (keep=65536, draft q4_0) and transitional (keep=32768,
 rem draft q8_0) candidates measured 16.4-16.9 GiB - over the 15,900 MiB budget on real
 rem hardware, so this fallback variant is what ships, with draft length 5.
+rem Re-measured 2026-12-01 with the direct-q4 attention kernel: same 15,707 MiB peak,
+rem decode 49 tok/s at 100K history (+30% over 11-30) and 21 tok/s at 241K.
 rem
 rem Model lookup: the KVMEM_MODEL and KVMEM_MMPROJ environment variables win; otherwise a
 rem start-local.cmd next to this script may set them; otherwise models\ next to this script.
@@ -46,8 +48,14 @@ rem Hybrid KV: the newest 32768 positions and the frontier unit in VRAM, the dra
 rem cache keeps its newest 196608 positions in VRAM and stays f16. No
 rem GGML_CUDA_FA_VEC_MAX_Q: at draft length 5 the vector kernel measured 16-22%
 rem slower than the MMA path at 100K/241K (plan 2.2 verification).
+rem GGML_CUDA_FA_MMA_Q4_0_MAX_Q=8: decode and MTP verification batches (up to 8 queries) read
+rem the q4_0 K/V directly in the MMA kernel (5-6x faster per call, no dequantization pass).
+rem Larger batches (prefill) keep the dequantize + f16 path: with the older K/V in RAM the
+rem direct kernel would pull the whole history over PCIe once per query tile (8x the traffic),
+rem which is far slower than dequantizing it once for long histories.
 set "CUDA_VISIBLE_DEVICES=0"
 set "CUDA_DEVICE_ORDER=PCI_BUS_ID"
+set "GGML_CUDA_FA_MMA_Q4_0_MAX_Q=8"
 set "LLAMA_KV_HYBRID_KEEP=32768"
 set "LLAMA_KV_HYBRID_DRAFT_KEEP=196608"
 

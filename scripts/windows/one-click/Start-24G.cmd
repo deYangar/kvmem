@@ -39,8 +39,13 @@ tasklist /fi "imagename eq llama-kvmem-server.exe" | find /i "llama-kvmem-server
 rem 24 GB keeps the whole KV cache in VRAM: no LLAMA_KV_HYBRID_* variables here.
 rem No GGML_CUDA_FA_VEC_MAX_Q: at draft length 5 the vector kernel measured 16-22%
 rem slower than the MMA path at 100K/241K histories (plan 2.2 verification).
+rem GGML_CUDA_FA_MMA_Q4_0_MAX_Q=8: the q4_0 MMA kernel reads the quantized K/V directly (no
+rem dequantization pass, 5-6x faster per call for decode and MTP verification batches); batches
+rem above 8 queries (prefill) take the dequantize + f16 path instead, which is 3-6% faster
+rem there because the f16 copy serves every query tile of a batch.
 set "CUDA_VISIBLE_DEVICES=0"
 set "CUDA_DEVICE_ORDER=PCI_BUS_ID"
+set "GGML_CUDA_FA_MMA_Q4_0_MAX_Q=8"
 set "LLAMA_KV_HYBRID_KEEP="
 set "LLAMA_KV_HYBRID_DRAFT_KEEP="
 
