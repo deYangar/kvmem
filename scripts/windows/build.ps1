@@ -78,6 +78,11 @@ if (!$HostOnly) {
     '-DGGML_NATIVE=OFF', '-DGGML_AVX=ON', '-DGGML_AVX2=ON', '-DGGML_FMA=ON',
     '-DGGML_F16C=ON', '-DGGML_BMI2=ON', '-DGGML_AVX512=OFF',
     '-DGGML_CUDA_FA_QUANTS=all')
+    # vendor/cpp-httplib links whatever find_package(OpenSSL) discovers (LLAMA_OPENSSL
+    # defaults ON). Dev machines find nothing, but a CI runner image ships OpenSSL and
+    # the binary then needs libssl-3-x64.dll at runtime - a dependency package.ps1
+    # refuses to ship unresolved. No tested build ever had HTTPS; pin that state.
+    $options += '-DLLAMA_OPENSSL=OFF'
 }
 if ($HostOnly) {
     $options += '-DKVMEM_BUILD_LLAMA=OFF'

@@ -56,6 +56,53 @@ jobs:
           python scripts/prepare-backends.py --backend llamacpp
           python scripts/prepare-backends.py --backend llamacpp --check
 
+      - name: Compute the build cache key
+        id: ckey
+        shell: pwsh
+        run: |
+          # Content-addressed over every compiled input - tracked sources, the pinned
+          # submodule, CUDA version, the arch list and the runner image - so re-tagging
+          # or editing packaging-only files reuses the compiled tree, while any change
+          # that feeds the compilers misses the cache cleanly.
+          $ErrorActionPreference = 'Stop'
+          $pattern = '\.(c|cc|cpp|cxx|h|hh|hpp|hxx|cu|cuh|in|cmake|patch|py|ps1|json)$|(^|/)CMakeLists\.txt$'
+          # a silently-failed git call would hash an empty material and collide
+          # unrelated source states onto one stale cache key; fail loudly instead
+          $files = @(git ls-files)
+          if ($LASTEXITCODE -ne 0 -or !$files) { throw 'git ls-files failed' }
+          $parts = foreach ($f in @($files | Where-Object { $_ -match $pattern })) {
+            $h = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash
+            "$h  $f"
+          }
+          $sub = (git -C backends/llamacpp rev-parse HEAD)
+          if ($LASTEXITCODE -ne 0 -or !$sub) { throw 'submodule rev-parse failed' }
+          $material = (@($parts | Sort-Object) -join "`n") + "`n" +
+              $sub + "`n" +
+              "$env:CUDA_VER`n$env:ImageVersion`n" + '${{ github.event.inputs.cuda_architectures }}'
+          $tmp = Join-Path $env:RUNNER_TEMP 'kvmem-cache-material.txt'
+          [IO.File]::WriteAllText($tmp, $material, [Text.UTF8Encoding]::new($false))
+          "key=buildwin-$((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.Substring(0, 32).ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - name: Restore the compiled build tree
+        id: bcache
+        uses: actions/cache/restore@v4
+        with:
+          path: build-win
+          key: ${{ steps.ckey.outputs.key }}
+
+      - name: Stamp the sources with a fixed timestamp
+        # Ninja is mtime-based: checkout and prepare-backends give every source a fresh
+        # stamp, which alone would rebuild the whole tree. The deps log records source
+        # mtimes too, so the SAME fixed stamp must be applied on cache-save runs as well,
+        # not only on restore runs, or every restored edge would look dirty.
+        shell: pwsh
+        run: |
+          $old = [datetime]'2000-01-01'
+          $skip = '\\(build-win|cuda-toolkit|\.git|dist)(\\|$)'
+          Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -Recurse -File |
+              Where-Object { $_.FullName -notmatch $skip } |
+              ForEach-Object { $_.LastWriteTime = $old }
+
       - name: Install CUDA ${{ env.CUDA_VER }} from the NVIDIA redistrib manifest
         shell: pwsh
         run: |
@@ -102,6 +149,7 @@ jobs:
           & "$env:CUDA_ROOT/bin/nvcc.exe" --version
 
       - name: Build with scripts/windows/build.ps1
+        id: build
         shell: pwsh
         run: |
           # hashtable splat binds named parameters; array splats bind positionally
@@ -114,6 +162,16 @@ jobs:
           $extra = '${{ github.event.inputs.cuda_architectures }}'.Trim()
           if ($extra) { $buildParams.CudaArchitectures = $extra }
           & scripts/windows/build.ps1 @buildParams
+
+      - name: Save the compiled build tree
+        # Runs right after a successful build so a later packaging failure does not
+        # burn the ~2h compile; a failed save (quota, size) must not fail the release.
+        if: steps.bcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: build-win
+          key: ${{ steps.ckey.outputs.key }}
 
       - name: Resolve the release tag
         id: tag
@@ -234,3 +292,19 @@ jobs:
             --notes "Automated build of tag $tag. See docs/long-context-vram-16g-24g-plan-20261130.md for the 16G/24G long-context configurations; Start-16G.cmd and Start-24G.cmd sit in the package root and in the release assets. The CI runner has no GPU: run the quality probes from the plan on real hardware before trusting the speed numbers."
         env:
           GH_TOKEN: ${{ github.token }}
+
+      - name: Upload the build tree for local packaging diagnosis
+        # When only packaging/publishing fails, the expensive build survives as an
+        # artifact: download it and point v6\ci_pkg_dryrun.ps1 -BuildDir at it to
+        # reproduce the exact CI packaging locally instead of burning another run.
+        if: ${{ failure() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-win-${{ github.run_id }}
+          path: |
+            build-win/bin
+            build-win/CMakeCache.txt
+            build-win/share
+            build-win/CMakeFiles/**/CMakeCUDACompiler.cmake
+          retention-days: 7
+          if-no-files-found: warn
