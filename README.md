@@ -1,638 +1,279 @@
-# KVMem: llama.cpp and ninfer backends
+# KVMem 长上下文增强版（16 GB / 24 GB 显卡）
 
-<a id="downloads"></a>
+这是 [KVMem](https://github.com/kvmem/kvmem) 的一个分支，基于上游 v0.18.0 的 llama.cpp 后端。它做两件事：
 
-## Downloads / 下载导航
+1. 让 Qwen3.8-27B 的完整 256K 上下文窗口，在 16 GB 和 24 GB 的 NVIDIA 显卡上都能用上。原版在 16 GB 显卡上只能用到窗口的一部分。
+2. 历史变长以后，decode（生成）明显变快。24 GB 显卡上，历史 100K token 时 decode 速度约为原版的 1.6 倍，241K token 时约为 2 倍。（这些数字不是同一天测的，口径见「速度对比」。）
 
-**Before starting / 启动前：Use English paths for the package and model. 运行包和模型的完整路径不能含中文，包括用户名、上级目录和文件名。**
+目前提供 Windows x64 的 CUDA 运行包，一个包覆盖从 GTX 16 系到 RTX 50 系的 NVIDIA 显卡。所有实测数字都来自一张 RTX 4090。
 
-| 用途 / Audience | 后端 / Backend | 模型 / Model | 下载 / Download | 状态 / Status |
-|---|---|---|---|---|
-| Windows NVIDIA RTX 30/40/50 | NInfer | `.ninfer` | [v0.18.0 RC1](https://github.com/kvmem/kvmem-llama.cpp/releases/tag/v0.18.0-ninfer-rc1) | 预发布 / Prerelease |
-| Windows NVIDIA | llama.cpp | GGUF | [CUDA RC3](https://github.com/kvmem/kvmem-llama.cpp/releases/tag/v0.16.0-rc3) | 预发布 / Prerelease |
-| Linux / WSL2 NVIDIA | llama.cpp | GGUF | [CUDA RC3](https://github.com/kvmem/kvmem-llama.cpp/releases/tag/v0.16.0-rc3) | 预发布 / Prerelease |
-| Windows / Linux / WSL2 AMD | llama.cpp | GGUF | [ROCm Beta2](https://github.com/kvmem/kvmem-llama.cpp/releases/tag/rc3-rocm-beta2) | 测试版 / Beta |
-| Windows Bonsai 2 | Bonsai 专用 / Dedicated | PTQ1 GGUF | [prism.3](https://github.com/kvmem/kvmem-llama.cpp/releases/tag/v0.16.0-rc3-prism.3) | 专用实验版 / Experiment |
-| 自行编译 / Build from source | llama.cpp | GGUF | [v0.17.0 source](https://github.com/kvmem/kvmem-llama.cpp/releases/tag/v0.17.0) | 仅源码 / Source only |
+**下载：[v0.18.1-16g24g 发布页](https://github.com/deYangar/kvmem/releases/tag/v0.18.1-16g24g)**
 
-**Windows RTX 30/40/50 users are encouraged to try the NInfer prerelease. 推荐 Windows RTX 30／40／50 系用户尝试 NInfer 预发布版。** NInfer uses `.ninfer` models; llama.cpp uses GGUF. Models are downloaded separately. 两个后端的模型格式不同，模型需另行准备。
+## 项目简介
 
-> Development branch: the framework references pinned llama.cpp and ninfer submodules under `backends/`, with versioned KVMem integration patches. See [repository layout and builds](docs/multi-backend-repository.md), [backend capabilities](docs/multi-backend.md), and [implementation differences](docs/multi-backend-differences.md). P6-P10 final qualification is still in progress.
+先说清楚 KVMem 本身是什么。它在 llama.cpp 上加了一层 KV 缓存管理：对话历史产生的缓存放进系统内存，显卡上只留一块大小有限的工作区。`llama-kvmem-server` 提供 OpenAI 兼容的接口，带工具调用，也可以加看图能力。这一部分本分支没有改动，原版的完整说明见[上游仓库](https://github.com/kvmem/kvmem)。
 
+本分支动的是缓存和注意力这一层：缓存放在哪里（混合 KV 缓存）、注意力怎么读缓存（直读量化缓存的内核）。另外把投机解码的启动参数调了一档，配了两个一键启动脚本。每处改动的原理和数字见下一节。
 
-This development checkout adds a Windows ninfer backend with native KVMem history storage, retrieval, multi-turn checkpoints and layer splitting across GPUs for text and resident/CPU Vision. See [multi-backend startup and build instructions](docs/multi-backend.md) for the 2026-10-07 source capabilities and their qualification scope. Existing llama.cpp entry points remain available. The prebuilt downloads below, including ninfer v0.18.0 RC1, predate that source.
+## 主要改进
 
-**QQ community / QQ 交流群：1040777853**
+### 1. 注意力内核直接读取量化缓存
 
-## Near-lossless Qwen3.8-27B at a full 256K workspace on 16 GiB VRAM
+开着投机解码（MTP）的时候，模型每走一步，都是一批 4 到 6 个 token 一起验证。原版处理这种批次的注意力内核只认 f16 格式，所以每一步都要先把整段历史的 K、V 缓存解量化一遍，存进一块临时显存。历史到 100K token 时，GPU 忙碌的时间里，22% 花在这上面。
 
-llama.cpp inference with tiered KV memory for long-running agents.
+本版的内核直接读 q4_0 格式的缓存，解量化这一步没有了。
 
-**KVMem** adds a bounded GPU KV working set, host-memory storage and query-based retrieval to [llama.cpp](https://github.com/ggml-org/llama.cpp). llama.cpp handles model loading, inference, quantization and MTP. The separate `llama-kvmem-server` provides OpenAI-compatible chat, tools and optional vision. This source version also supports opt-in NVMe snapshots for inactive sessions; the rc3 prebuilts listed below predate that feature.
+| 单次注意力调用（262K 历史） | 原来的做法 | 本版 |
+|---|---|---|
+| 一批 6 个 token | 4,246 µs | 715 µs |
+| 一批 1 个 token | 1,608 µs | 688 µs |
+| 一批 512 个 token（prefill） | 29,896 µs | 35,045 µs |
 
-This port supports **Qwen3.8-27B GGUF quants**, including IQ3 and IQ4. The sibling [kvmem-qw3](https://github.com/kvmem/kvmem-qw3) is a CUDA-native runtime focused on Q8, primarily tested on RTX PRO 6000.
+最后一行说明 prefill（读提示词）那一步不该用新内核。批次大的时候，解量化一次、供整批复用，反而更省。所以两个启动脚本都设了 `GGML_CUDA_FA_MMA_Q4_0_MAX_Q=8`：一批不超过 8 个 token 才走新内核，更大的批次走原来的路。prefill 速度和显存占用与原来相同。
 
-The logical workspace (`-c`) can extend beyond 256K using host RAM; quality at those lengths remains experimental.
+新内核的启用条件：显卡架构 Turing 及以上，注意力头维度 256，K 和 V 都是 q4_0。Qwen3.8-27B 满足。`GGML_CUDA_FA_MMA_Q4_0_MAX_Q` 不设时不限批次大小，设成 0 就关掉新内核。
 
-The [KVMem paper](https://arxiv.org/abs/2609.04852) shows that, on queries up to 256K, keeping only a **32K GPU-resident active context** is essentially lossless versus the **full 256K** history: **LongMemEval-S** 85.6% vs 86.6% accuracy, **AgentLongBench** 60.9% vs 59.5% task success.
+### 2. 混合 KV 缓存：16 GB 显卡用上完整的 256K 窗口
 
-**KV streaming vs. KVMem.** Both methods support a full 256K context on a 16 GiB GPU by storing part of the KV cache in host RAM. [Raymond Huang’s adaptive KV-cache streaming](https://medium.com/@raymond860909/running-qwen-27b-on-16g-vram-with-full-context-length-building-adaptive-kv-cache-streaming-for-bf1e819116e9) keeps part of the KV cache in VRAM and stores the rest in host RAM. During decoding, it prefetches the offloaded KV layer by layer through reusable GPU buffers, overlapping transfers with computation. This preserves attention over the entire history, but longer contexts increase both attention work and PCIe traffic, eventually slowing decode.
+原版每次只把一部分历史搬进显存窗口来算注意力。16 GB 显卡上，这个窗口最多开到 131K token：模型能看到最前面的 29K token 和最近的 86K token。历史到 184K 时，要查的资料已经在窗口外面——让它逐字复述 53 个数字，一个都对不上。
 
-KVMem retrieves relevant historical blocks into a bounded GPU window, limiting the KV used for attention. On RTX 5060 Ti, the current MTP3 256K tool benchmark achieves **32–33 token/s decode**, **437–463 token/s prefill for initial computation** and **242–253 token/s overall prefill**, including input reprocessing and cache management.
+本版加了一条新路：较早的 KV 缓存留在系统内存里，显卡算注意力时直接经 PCIe 读，不用先搬回显存。这样整个 256K 窗口都在模型的视野里。
 
-**Performance on faster GPUs.** Our measurements use the RTX 5060 Ti, the entry-level 16 GB option in the desktop RTX 50 series. The 16 GB RTX 5070 Ti and RTX 5080 offer substantially more compute and roughly twice the memory bandwidth ([NVIDIA specifications](https://www.nvidia.com/en-us/geforce/graphics-cards/compare/)). We therefore expect substantially faster GPU prefill and decode on these cards. Actual gains depend on the workload, CPU and host-memory transfers; benchmarks on these GPUs are welcome.
+- 最新的 32,768 个位置留在显存里。对话短的时候，速度和 24 GB 配置一样。
+- 历史超过约 65K token 之后，更早的缓存（按 32,768 个位置一块）挪到系统内存。历史越长，每一步要经 PCIe 读的数据越多，decode 也越慢。
+- 显存峰值 15,707 MiB。241K 历史时的逐字复述，结果和 24 GB 配置一致。
 
-Previous milestone: [`v0.16.0-rc3`](docs/milestones/v0.16.0-rc3.md) (pre-release).
+两个环境变量控制它：`LLAMA_KV_HYBRID_KEEP` 决定主模型留多少个最新位置在显存，`LLAMA_KV_HYBRID_DRAFT_KEEP` 决定草稿模型留多少。不设这两个变量，行为和原来一样。
 
-**Limitation:** one generation cannot exceed `--kvmem-gen-reserve` (16384 tokens on the IQ3 recipe, 12288 on IQ4), including thinking. Retrieval pins the GPU window; new tokens only use those reserved slots. We are working on fixing this. For agent use, add a line to the system prompt such as: *Keep each turn's output, including thinking, within 16384 tokens* (use 12288 on IQ4). That makes oversized single-turn replies much less likely.
+### 3. 草稿长度 5 的启动参数
 
-Source version: **0.17.0**. See the [English / 中文 release notes](docs/releases/v0.17.0.md) for the core changes. The prebuilt downloads below are older rc3/beta 2 packages, not v0.17.0 binaries.
+Qwen3.8-27B 自带 MTP 头，可以做投机解码。原版默认草稿长度 3。本版的启动脚本改成 5，接受阈值（`--spec-draft-p-min`）设成 0.3。
 
-## How KVMem works
+这两个都是原版就有的参数，原版用户加两个参数也能用上。实测（RTX 4090，全显存）：草稿长度 5 比长度 3 快 25% 到 34%，每步接受 5.9 个 token 对 4.0 个，输出内容逐字一致。
 
-Completed KV blocks are stored in host RAM. For each agent step, KVMem retrieves relevant blocks using the current query and places them in chronological order in a bounded GPU working set. Previously computed KV is reused across turns.
+### 4. 一键启动脚本
 
-![High-level KVMem flow](docs/assets/kvmem-flow.svg)
+`Start-24G.cmd` 和 `Start-16G.cmd`。双击启动，模型放进 `models\` 目录就行。
 
-Core flags (what the 16 GiB recipes still pass):
+### 5. Windows CUDA 自动编译与发布
 
-| Flag | Meaning |
+推一个版本标签，GitHub Actions 会自动装 CUDA 13.4.1、打补丁、编译、打包、建发布页。同样的源码第二次编译能命中缓存。构建脚本 `scripts/windows/build.ps1` 只改了一处：显式关掉 OpenSSL 依赖，保证自动编译出来的程序和实测用的是同一套配置。
+
+### 没有改动的地方
+
+- 模型、量化格式、KVMem 的检索逻辑都没动。
+- prefill（读提示词）的速度没变。
+- 这个分支基于上游 v0.18.0，不含上游之后 master 上的新功能。
+
+## 环境要求
+
+### 支持的显卡架构
+
+运行包里编了 6 种显卡架构，对应下面的卡：
+
+| 架构 | 代表型号 |
 |---|---|
-| `-c` | Logical workspace, including history stored off GPU. 256K is the tested default; larger is experimental. |
-| `--kvmem-budget` | How many historical tokens retrieval may keep on GPU. |
-| `--kvmem-lrfu` | Enable history ranking for retrieval TopK (default off). Sink, recent and media pins still apply. |
-| `--kvmem-lrfu-lambda X` | History decay in `[0,1]`, default `0.5`. |
-| `--kvmem-lrfu-top-frac X` | Fraction of current retrieval scores eligible for a history hit, `(0,1]`, default `0.9`; threshold ties also qualify. |
-| `--kvmem-score-agg mean\|max` | GQA query-head aggregation, default `mean`. `max` is independent of LRFU and takes the largest cosine within each GQA group. |
-| `--kvmem-sink-tokens N` | Server and CLI: always keep the prefix in the GPU working set. Default `0` keeps one block (not disabled). Positive values round down to whole blocks, with a minimum of one block. For example, with block size 128, `1024` keeps 1024 tokens and `129` keeps 128. These blocks count toward `--kvmem-budget`. |
-| `--kvmem-gen-reserve` | GPU slots reserved for new tokens so retrieval cannot fill the pool. **One generation cannot exceed this length** (including thinking). |
-| `--kvmem-conversations N` | How many conversations retain their KV in host RAM or the optional session disk cache. Default `1` reproduces earlier behavior, where a different conversation discards the previous one. Higher values let the server switch between conversations without reprocessing them. With `--parallel P`, the effective count is `max(N, P)` and up to P requests run together. Needs flash attention. |
-| `--kvmem-conversations-gb GB` | Soft cap on accounted RAM summed over active and inactive sessions. Move inactive sessions to NVMe by LRU when enabled, or evict them when RAM-only; an oversized active session continues with a warning. Default `0` means no byte cap. Requires `--kvmem-conversations N` with `N > 1`. |
-| `--kvmem-session-ram-gb GB` | Alias for the total active + inactive session RAM **soft** cap. Active KV may exceed it; idle KV moves to NVMe by LRU when enabled. `0` remains unlimited. |
-| `--kvmem-session-nvme-gb GB` | Enable disk storage for inactive sessions with this total quota. RAM pressure spills sessions to disk; disk pressure discards them by LRU. Default `0` disables it. |
-| `--kvmem-session-cache-dir PATH` | Directory on your NVMe/SSD for the session files; required when session disk caching is enabled. |
-| `--kv-dtype` | Sets the same cache type for **main** attention K and V (IQ3 q8_0, IQ4 q5_0). Use `-ctk q8_0 -ctv q4_0` for mixed precision. |
-| `--spec-type draft-mtp` | Enable multi-token prediction. |
-| `--mmproj` | Vision projector GGUF. Omit for text-only. |
-| `--video-fps F` | Video sampling rate, default `2.0` FPS. A finite value `<=0` uses the video's native frame rate. See [Video input](#video-input). |
+| 75 | GTX 16 系、RTX 20 系、T4 |
+| 80 | A100 |
+| 86 | RTX 30 系、A40、RTX A4000 / A5000 / A6000 |
+| 89 | RTX 40 系、L4、L40、L40S、RTX 4000 / 5000 / 6000 Ada |
+| 90 | H100、H200 |
+| 120a | RTX 50 系、RTX PRO Blackwell |
 
-KVMem retrieval is on by default, with 128-token blocks, query replay `auto`, query policy `user`, MTP draft length 3, F16 draft KV, and ReplaySSM. You do not need to pass those unless you are overriding them. GPU KV size is `budget + gen_reserve`. When history exceeds `--kvmem-budget`, retrieval picks blocks for the current last-user query. Clients should send the full `messages` history each turn.
+不支持的：
 
-The optional LRFU and GQA max switches are shared by the llama.cpp CLI/server and ninfer server. To enable both, add `--kvmem-lrfu --kvmem-score-agg max`. LRFU updates once after the accepted input's query statistics and retrieval replay are complete; decode pressure reselections reuse that committed history. Full prefix identity decides whether a new request inherits a prior round. Regeneration and edits restore the matching parent round. This uses query-to-mean-K retrieval scores, without collecting action-token attention or changing the retrieval budget. LRFU currently supports retrieval TopK; quota mixing is not implemented.
+- Volta 及更早的卡（V100、Titan V、GTX 10 系及更老的卡）。包里没有这些架构，也没有留运行时编译的退路。
+- 数据中心的 Blackwell（B100、B200、GB200）。
+- AMD 和 Intel 显卡。上游的 ROCm 包不含本分支的改动。
+- Windows arm64，以及 Linux、macOS。源码里的改动不依赖 Windows，可以自己编译。
 
-The current Windows source launchers (`start-backend.ps1`, `start-ninfer.ps1` and IQ3/IQ4 via `start-server.ps1`) enable LRFU with lambda `0.5`, hit fraction `0.9` and GQA `max` by default. Sink and recent each default to `5120` tokens and count toward B. The unified launcher's default B is `32768`; the ninfer/IQ3/IQ4 recipes retain their existing B/R. Override keep windows with `-SinkTokens` and `-RecentTokens`, and ranking with `-LrfuLambda`, `-LrfuTopFraction` and `-ScoreAggregation`; use `-NoLrfu -ScoreAggregation mean` for plain mean retrieval. These flags require the updated workers; previously published ZIPs are unchanged.
+### 按显存选择启动脚本
 
-With `--kvmem-conversations` above 1, that history is also the conversation's identity: no client API change and no conversation id are required. A request that continues a stored conversation extends it, while a request that only shares a system prompt or chat template starts a separate one instead of truncating the stored tail. A match is usable only when a recurrent checkpoint exists at or before it; otherwise the request is an ordinary cache miss. Details and limits are in [Multi-conversation KV cache](docs/multi-conversation-kv-cache.md). Combine `--parallel 2 --kvmem-conversations 3` for two GPU working sets and three host caches with dynamic lane assignment; see [Multi-lane conversations](docs/multi-lane-conversations.md).
-
-For example, add `--kvmem-conversations 3 --kvmem-session-ram-gb 12 --kvmem-session-nvme-gb 40 --kvmem-session-cache-dir D:/KVMem/session-cache` to retain sessions across RAM and disk. The active session must fit the machine's actual RAM. A new server run reclaims marked, unlocked cache directories left by earlier runs, while preserving live servers' caches. Legacy directories without a marker and files that fail deletion need manual attention. See [Session disk cache](docs/session-disk-cache.md) for accounting and recovery, the [1:10 multi-session stability test](docs/session-exchange-stability.md) for the large exchange check, and the [three-session 5 GiB K8/V4 test](docs/three-session-5g-k8v4-stability.md) for a real-model 10 GiB NVMe and cold-prefill comparison.
-
-## How KVMem attaches to llama.cpp
-
-`kvmem/` holds the host store and retrieval logic; `src/adapter/` connects it through llama.cpp’s memory interface. Attention kernels and original positions stay unchanged. Reselection transfers only blocks that changed.
-
-`backends/llamacpp/` and `backends/ninfer/` reference existing upstream projects at fixed commits. `backends/patches/` retains the tested KVMem integration; build wrappers initialize and prepare their selected backend automatically. For direct CMake builds, run `python scripts/prepare-backends.py` first. See the [backend workflow](docs/multi-backend-repository.md).
-
-## Tested platform
-
-- Ubuntu 22.04.5 on WSL2, x86-64.
-- RTX 5060 Ti with 16 GiB VRAM; Intel Core Ultra 7 255H and 32 GiB RAM (19.53 GiB visible to WSL2).
-- CMake 4.4.3 and CUDA 13.2.86.
-
-The CUDA measurements above use the listed NVIDIA platform. Experimental AMD/ROCm builds for Windows and Linux/WSL2 are documented in the [ROCm guide](docs/rocm.md). Metal integration is not included.
-
-## Prebuilt downloads
-
-<details>
-<summary>llama.cpp package requirements / llama.cpp 运行包详细要求</summary>
-
-| Platform | Download | Notes |
+| 显存 | 用哪个脚本 | 说明 |
 |---|---|---|
-| Windows x64 — CUDA 13.2.86 | [v0.16.0-rc3](https://github.com/kvmem/kvmem-llama.cpp/releases/tag/v0.16.0-rc3) | Recommended **runtime** ZIP; GPU targets 75/80/86/89/90/120a. Quantizer is a separate optional ZIP. |
-| Windows x64 — CUDA 12.9.86 | [v0.16.0-rc3](https://github.com/kvmem/kvmem-llama.cpp/releases/tag/v0.16.0-rc3) | Alternative **runtime** ZIP; GPU targets 70/75/80/86/89/90/120a, including Volta. Quantizer is a separate optional ZIP. |
-| Linux / WSL2 x86_64 — CUDA 13.2.86 | [v0.16.0-rc3 tar.gz](https://github.com/kvmem/kvmem-llama.cpp/releases/download/v0.16.0-rc3/kvmem-v0.16.0-rc3-linux-x86_64-cuda13.2.86.tar.gz) | Runtime with CUDA libraries and both UIs; GPU targets 75/80/86/89/90/120a. Requires glibc 2.35+ and AVX2/FMA/F16C/BMI2. |
-| Linux / WSL2 x86_64 — CUDA 12.9.86 | [v0.16.0-rc3 tar.gz](https://github.com/kvmem/kvmem-llama.cpp/releases/download/v0.16.0-rc3/kvmem-v0.16.0-rc3-linux-x86_64-cuda12.9.86.tar.gz) | Runtime with CUDA libraries and both UIs; GPU targets 70/75/80/86/89/90/120a, including Volta. Requires glibc 2.35+ and AVX2/FMA/F16C/BMI2. |
-| Windows x64 — ROCm (beta 2) | [rc3-rocm-beta2](https://github.com/kvmem/kvmem-llama.cpp/releases/tag/rc3-rocm-beta2) | Native HIP runtime ZIP for gfx1100/gfx1200/gfx1201 (RX 7900 / 9060 XT / 9070 series). |
-| Linux / WSL2 x86_64 — ROCm (beta 2) | [rc3-rocm-beta2](https://github.com/kvmem/kvmem-llama.cpp/releases/tag/rc3-rocm-beta2) | Runtime tar.gz built on Ubuntu 24.04 with ROCm 7.2.x; other distributions may need a source build. |
+| 24 GB 及以上 | `Start-24G.cmd` | 整个窗口都在显存里。进程显存峰值 19,408 MiB，还要给桌面留 2 到 3 GB。 |
+| 16 GB | `Start-16G.cmd` | 混合缓存。进程显存峰值 15,707 MiB。另有一部分缓存在系统内存里，实测进程共享内存峰值 5,738 MiB。 |
+| 12 GB 及以下 | 两套都跑不了 | 模型权重加运行开销就要 13,671 MiB。 |
 
-Linux rc3 packages use the same source as Windows and include independent `scripts/linux/start-iq3.sh` / `start-iq4.sh` launchers. CUDA Toolkit, Python and Node.js are not required to run these packages. See the [Linux / WSL2 quick start and validation notes](https://github.com/kvmem/kvmem-llama.cpp/releases/tag/v0.16.0-rc3) and verify downloads with [SHA256SUMS](https://github.com/kvmem/kvmem-llama.cpp/releases/download/v0.16.0-rc3/SHA256SUMS). The source-tree launcher commands below apply to source builds; use the packaged README for prebuilt launcher arguments.
+常见的 24 GB 卡有 RTX 3090、3090 Ti、4090、A5000。常见的 16 GB 卡有 RTX 4060 Ti 16 GB、4080、5060 Ti 16 GB、5070 Ti、5080、T4。
 
-No model weights are bundled. For a Windows text-only setup, download the
-ready-made IQ3 `-mtp` model linked in the [Windows quick start](scripts/windows/README.md).
-For vision, download **`mmproj-Qwen3.8-27B-Q5_K-MIX.gguf`** from
-[HermiHg](https://huggingface.co/HermiHg/Qwen3.8-27B-mmproj-Q5_K-MIX-GGUF) and pass its path with `-Mmproj`
-(Windows launchers) or `--mmproj` (server). No local projector quantization is
-needed. The performance tables below retain their original Q8/BF16 projectors.
-The locally converted IQ4 MTP-Q4_0 main model does not yet have a project-provided
-download link in this release; use your prepared file or the optional quantizer.
-The recipes and conversion commands below document the historical tested setup.
+20 GB 的卡没有测过。按 24 GB 配置的峰值算，给桌面只剩 1 GB 出头，想稳一点可以用 `Start-16G.cmd`。
 
-</details>
+### 其他系统要求
 
+- Windows x64。
+- CPU 支持 AVX2、FMA、F16C、BMI2。
+- 显卡驱动支持 CUDA 13（R580 及以上）。
+- 装有 Visual C++ 运行库。
 
-## Clone, patch, build
+**实测范围只有一张 RTX 4090**（桌面机，PCIe 4.0 x16）。16 GB 的数字是在这张卡上把进程限制到 15,900 MiB 模拟出来的，没有在真正的 16 GB 显卡上跑过。笔记本、PCIe x8 链路、多卡都没测过。下面速度表里的数字是 4090 的。16 GB 的中端卡达不到这个速度，prefill 掉速会更明显。
 
-The isolated multi-backend refactor adds a C++17 [native memory contract](docs/memory-backend-contract.md),
-including transfer lifecycle and payload tests. Production adapter migration is a later step;
-the existing server entry point remains the llama.cpp adapter.
+## 安装与使用
 
-Building uses a C++17 compiler, CMake and **CUDA Toolkit 13.2 Update 2 (nvcc 13.2.86) or newer**. The Linux startup scripts use Python 3.10+ and `ss` (iproute2).
+1. 从[发布页](https://github.com/deYangar/kvmem/releases/tag/v0.18.1-16g24g)下载 `kvmem-0.18.1-16g24g-windows-x64-cuda.zip`（740,892,689 字节）。旁边有 `.sha256` 文件，下载后校验一下。
+2. 解压到一个纯英文路径。路径里不能有中文，包括用户名。
+3. 模型放进解压目录的 `models\`：
+   - `Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf`（必须），[下载](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF/blob/main/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf)
+   - `mmproj-Qwen3.8-27B-Q5_K-MIX.gguf`（可选，看图用），[下载](https://huggingface.co/HermiHg/Qwen3.8-27B-mmproj-Q5_K-MIX-GGUF/blob/main/mmproj-Qwen3.8-27B-Q5_K-MIX.gguf)
+4. 双击 `Start-24G.cmd` 或 `Start-16G.cmd`。
+5. 服务起在 `http://127.0.0.1:18200`，走 OpenAI 兼容接口 `/v1/chat/completions`。关掉脚本窗口就停。
 
-**CUDA compiler version matters for correctness.** The validated baseline is nvcc **13.2.86** on Linux/WSL2 and native Windows. A Windows build made with nvcc 13.2.51 produced garbage output from Qwen3.8-27B IQ3_S even with KVMem and MTP disabled; rebuilding unchanged source with 13.2.86 restored correct output. A successful build, health check or small Q8 model test does not validate IQ3 inference. Newer toolchains still need correctness testing before release.
+这个包没有带网页界面，用你自己的客户端连。
 
-Check `nvcc --version` for the compiler selected by CMake; `release 13.2` alone is insufficient, and the CUDA version shown by `nvidia-smi` describes driver support. After upgrading the Toolkit, configure a **new build directory** and rebuild the binaries. Updating the driver or replacing CUDA DLLs does not fix CUDA kernels already compiled into an old binary.
+要改端口或模型路径：在启动脚本旁边放一个 `start-local.cmd`，里面设 `KVMEM_MODEL`、`KVMEM_MMPROJ`、`KVMEM_PORT`，`KVMEM_EXTRA` 放附加的服务端参数。直接设成系统环境变量也行，优先级更高。各变量的用途见下一节。
 
-The [native Windows CUDA build](scripts/windows/README.md) disables the legacy raw-block NVMe tier and includes PowerShell launchers; the session snapshot cache described above is independent of that build option. The performance results below remain Linux/WSL2 measurements.
+包里还有上游原有的 `scripts\windows\start-iq3.ps1` 等脚本，以及一份上游 rc3 时期的 `README.md`。那些讲的是原版的启动方式，和本分支的两个脚本没有关系。那份 README 里提到的网页界面，这个包里也没有。
 
-```bash
-git clone --recurse-submodules --branch feat/multi-backend-framework https://github.com/kvmem/kvmem-llama.cpp.git
-cd kvmem-llama.cpp
-python scripts/prepare-backends.py --backend llamacpp
-scripts/build-cuda.sh
-```
+## 配置项一览
 
-This branch includes the integrated backend sources. Upstream baseline revisions and licenses are recorded in [backends/versions.json](backends/versions.json). Historical release tags keep their original layouts; do not replay their patches onto this branch.
+第一类是启动脚本认的环境变量，用来改模型位置、端口和附加参数：
 
-`scripts/build-cuda.sh` sets `GGML_CUDA_FA_QUANTS=all` (needed for `--kv-dtype q5_0` on hybrid models). Binaries: `build/bin/llama-kvmem-server`.
+| 变量 | 作用 |
+|---|---|
+| `KVMEM_MODEL` | 主模型文件路径 |
+| `KVMEM_MMPROJ` | 视觉头文件路径（看图能力用） |
+| `KVMEM_PORT` | 服务端口（默认 18200） |
+| `KVMEM_EXTRA` | 传给 `llama-kvmem-server` 的附加参数 |
 
-The build script defaults to `CMAKE_CUDA_ARCHITECTURES=120a-real` for the tested RTX 5060 Ti. For another GPU, set `CMAKE_CUDA_ARCHITECTURES` to its appropriate target when running the script; other GPU targets have not been tested here.
+第二类控制缓存和内核的行为。两个启动脚本已经设好，想自己搭配置时才需要动：
 
-## Browser chat
-
-The updated Windows rc3 runtime packages include both UIs: **full UI by default** at `share/kvmem/ui`, plus the lightweight UI at `share/kvmem/ui-lightweight`. Their independent `start-iq3.ps1` / `start-iq4.ps1` scripts accept only `-Model`, `-Mmproj` and optional `-Gpu` (default `0`, index or UUID). They directly invoke the server and no longer use shared launch helpers. To choose the lightweight UI, edit `$UiDir` in the script to end in `share\kvmem\ui-lightweight`; to disable UI, replace `--webui` with `--no-ui`. Edit `$Port = 18200` to change the port. Download the runtime ZIP again for these updated scripts. Full UI does not add server-side tool execution or stream resumption to the KVMem backend. See the [Windows runtime guide](scripts/windows/README.md) for a complete launch command.
-
-The optional lightweight UI reuses llama.cpp's Markdown/code renderer, input components and browser-local history. It supports text and images, separate thinking effort/budget controls, stopping generation, and server-measured decode speed. It does not execute tools or manage model loading.
-
-Build the static page once with Node.js 22 and npm:
-
-```bash
-python3 scripts/build-webui.py
-```
-
-Add `--full-ui` to build the full upstream UI, including its generated icons and PWA assets. Use separate `--output` directories when keeping both builds.
-
-Then start the rebuilt server with the usual IQ3/IQ4 script and open `http://127.0.0.1:18200/`. The server automatically serves `build/share/kvmem/ui/` when present. Precompiled packages can include the page, so users do not need Node.js. `--ui-dir PATH` selects another static directory; `--no-ui` disables the page.
-
-Chat histories stay in this browser. Switching histories can require recomputing an uncached prompt; normal continuation reuses the existing KV cache. Closing or reloading the page interrupts generation; stream resumption is not included.
-
-## llama-server CLI compatibility
-
-The rc3 version of `llama-kvmem-server` accepts the common flags below with
-their llama.cpp meanings. Use the rc3 binaries or rebuild from source; rc2
-binaries predate these additions. This is an independent server with one lane by default, so it does not
-yet accept every `llama-server` option.
-
-| Options | Meaning |
-| --- | --- |
-| `-t`, `--threads`; `-tb`, `--threads-batch` | CPU generation/batch threads; values <= 0 select hardware concurrency. An explicit `-t` also sets batch threads unless `-tb` is given. |
-| `-b`, `--batch-size`; `-ub`, `--ubatch-size` | Logical/physical batch sizes. Omitted `-ub` retains KVMem's existing default of the logical batch size. |
-| `-fa`, `--flash-attn on\|off\|auto` | Flash Attention mode; also applied to the MTP draft context. Backend/model restrictions still apply. |
-| `-ngl`, `--gpu-layers`, `--n-gpu-layers` | Nonnegative layer count or `all` (`-2`). Automatic GPU fitting (`auto`/`-1`) is not implemented and produces an error. |
-| `-a`, `--alias` | Model name returned by `/v1/models`, `/props` and chat responses. |
-| `--api-key`, `--api-key-file` | API authentication; details below. |
-| `-lm`, `--load-mode` | `auto`, `none`, `mmap`, `mlock`, `mmap+mlock`, `dio`; legacy `--mmap`, `--no-mmap`, `--mlock` map to the corresponding mode. Last loading-mode flag wins. |
-| `-np`, `--parallel` | `1` (default) through `4` independent inference lanes sharing model weights and a global conversation pool. Supports text/images and optional MTP on one CUDA device, with a shared CPU/GPU projector. NVMe/session disk remains single-lane. KV budgets apply per lane; host RAM budgets apply per conversation. See [design](docs/multi-lane-conversations.md). |
-| `-to`, `--timeout` | HTTP read/write timeout in seconds; KVMem retains its 1800-second default. |
-| `--threads-http` | HTTP worker count; <= 0 selects automatically. Multiple inference lanes require at least `2 * parallel` HTTP workers; automatic selection enforces this floor. |
-| `-dev`, `--device`; `--list-devices` | Select one device or an explicit CUDA list such as `CUDA0,CUDA1`; `none` selects CPU. List devices without loading a model. |
-| `-mg`, `--main-gpu`; `-sm`, `--split-mode` | Experimental CUDA multi-GPU supports `layer` or `tensor` with `--gpu-layers all`. `none` remains available for one GPU. |
-| `-ts`, `--tensor-split` | Split proportions, with one value for each explicitly selected GPU. |
-| `-mmdev`, `--mmproj-device` | Select the vision projector's device independently of the language model; `none` places it on CPU. |
-
-Additional upstream aliases: `--usage` = `--help`, `--predict` = `--n-predict`,
-`-s` = `--seed`, `-mm` = `--mmproj`, `--no-webui` = `--no-ui`, and
-`--path` = `--ui-dir`.
-
-The experimental CUDA layer path is opt-in. For example:
-
-```powershell
-.\llama-kvmem-server.exe --model C:\models\model.gguf --device CUDA0,CUDA1 --split-mode layer --tensor-split 2,1 --gpu-layers all --spec-type none --kvmem-budget 32768
-```
-
-Use `--list-devices` to obtain device names; the example budget must fit every
-owning GPU. A multi-GPU request requires CUDA devices, full layer offload and
-`--split-mode layer` or `tensor`. KVMem capture and KV layout use a synchronous
-backend path for correctness. On two GPUs, embedded `nextn` MTP is experimental.
-Layer mode requires an explicit `--kvmem-mtp-state snapshots` or `replay`;
-tensor mode supports `snapshots` only. `auto` and independent draft models are
-not supported for multi-GPU MTP. Row split remains unsupported. See the
-[layer guide](docs/multi-gpu-layer.md) and [tensor guide](docs/multi-gpu-tensor.md).
-Automatic discovery still requires an explicit choice when several GPUs are
-present. Indices refer to the visible device list (and to the selected list
-when `--device` is supplied). Single-GPU defaults remain unchanged.
-
-Threads, physical batch size and Flash Attention settings propagate to MTP.
-Existing model, host/port, context, sampling, chat-template, vision and KV-cache
-flags remain available; run `--help` for the full supported list. `-n` / `--n-predict`
-now defaults to `-1`, matching llama-server: no additional output-token cap.
-Generation still stops at EOS/stop sequences and remains bounded by the available
-context and KVMem generation reserve; a request may set `max_tokens` explicitly.
-Other KVMem defaults
-and `--kvmem-*` controls remain unchanged. Numeric arguments reject malformed and
-out-of-range values. Context size must be positive; `--n-predict` accepts `-1`
-or a positive number.
-
-For example, append these options to an existing model/KVMem launch command:
-
-```sh
---threads 8 --threads-batch 8 --batch-size 512 --ubatch-size 128 \
---flash-attn on --gpu-layers all --parallel 1 --alias kvmem-27b \
---api-key-file /path/to/api-keys.txt
-```
-
-`--api-key KEY1,KEY2` accepts comma-separated keys (CSV quoting is supported).
-`--api-key-file PATH` reads one key per line, ignoring blank lines and lines
-starting with `#`; Windows CRLF files are supported. Repeated key flags append
-allowed keys. Keys must contain printable ASCII without whitespace; empty lists,
-empty/unreadable key files and malformed quoting fail startup.
-
-Clients send `Authorization: Bearer YOUR_KEY` (or `X-Api-Key: YOUR_KEY`). With
-keys configured, API routes including `/props` and `/v1/models` require a matching
-key and return HTTP 401 otherwise. Health checks, CORS preflights and mounted UI
-assets remain public. Loading the UI does not grant access to authenticated APIs;
-clients must supply the key. Without key flags, authentication remains disabled.
-
-Regression checks: `kvmem-server-options-test` and
-`kvmem-conversation-store-test` via CTest, and
-`python scripts/test_server_compat.py --server /path/to/llama-kvmem-server`.
-Add `--model PATH` for live auth/inference checks, `--mtp` for MTP, and
-`--mmproj PATH --image PATH` for the optional vision fixture containing `6037`.
-Dynamic lane/conversation integration (optional `--mmproj`, `--mmproj-device`, `--mtp`):
-`python scripts/test_server_lane_conversations.py --server PATH --model PATH --output DIR`.
-
-Interleaved conversations need a model of their own:
-`python scripts/test_server_conversations.py --server PATH --model PATH --output DIR`.
-
-### Environment variables and startup diagnostics
-
-Supported environment variables use the names from this project's pinned
-llama.cpp version. Values pass through the same validation as CLI arguments.
-For ordinary settings, precedence is **CLI > environment > default**. Environment
-values are validated first, so an invalid environment value must be corrected
-even when a CLI override is present. API keys are additive: environment keys,
-environment key files, CLI keys and CLI key files all add allowed credentials.
-A CLI key does not revoke an environment key.
-
-| Environment variables | Corresponding settings |
-| --- | --- |
-| `LLAMA_ARG_MODEL`, `LLAMA_ARG_ALIAS` | Model path and API model name |
-| `LLAMA_ARG_HOST`, `LLAMA_ARG_PORT`, `LLAMA_ARG_TIMEOUT`, `LLAMA_ARG_THREADS_HTTP` | HTTP server |
-| `LLAMA_ARG_CTX_SIZE`, `LLAMA_ARG_N_PREDICT`, `LLAMA_ARG_BATCH`, `LLAMA_ARG_UBATCH`, `LLAMA_ARG_THREADS` | Context, output and CPU/batch configuration |
-| `LLAMA_ARG_DEVICE`, `LLAMA_ARG_N_GPU_LAYERS`, `LLAMA_ARG_MAIN_GPU`, `LLAMA_ARG_SPLIT_MODE`, `LLAMA_ARG_TENSOR_SPLIT` | GPU selection; the same CUDA layer/tensor multi-GPU restrictions apply |
-| `LLAMA_ARG_FLASH_ATTN`, `LLAMA_ARG_CACHE_TYPE_K`, `LLAMA_ARG_CACHE_TYPE_V`, `LLAMA_ARG_N_PARALLEL` | Attention, KV types and lane count |
-| `LLAMA_ARG_LOAD_MODE`, `LLAMA_ARG_MMAP`, `LLAMA_ARG_MLOCK` | Model loading; legacy environment options apply before `LOAD_MODE` |
-| `LLAMA_ARG_MMPROJ`, `LLAMA_ARG_MMPROJ_OFFLOAD`, `LLAMA_ARG_IMAGE_MIN_TOKENS`, `LLAMA_ARG_IMAGE_MAX_TOKENS` | Vision |
-| `LLAMA_ARG_UI`, `LLAMA_ARG_STATIC_PATH` | UI enabled/disabled and static directory |
-| `LLAMA_API_KEY`, `LLAMA_ARG_API_KEY_FILE` | Authentication; no secret values are logged |
-| `LLAMA_ARG_JINJA`, `LLAMA_ARG_CHAT_TEMPLATE`, `LLAMA_ARG_CHAT_TEMPLATE_FILE`, `LLAMA_ARG_CHAT_TEMPLATE_KWARGS` | Templates; disabling Jinja is unsupported |
-| `LLAMA_ARG_REASONING_EFFORT`, `LLAMA_ARG_THINK_BUDGET`, `LLAMA_ARG_THINK_BUDGET_MESSAGE`, `LLAMA_ARG_TOP_K` | Reasoning and top-k sampling |
-| `LLAMA_ARG_SPEC_TYPE`, `LLAMA_ARG_SPEC_DRAFT_N_MAX`, `LLAMA_ARG_SPEC_DRAFT_P_MIN` | Existing MTP settings; independent draft models remain unsupported |
-
-Boolean environment values accept `1/0`, `true/false`, `on/off`, `yes/no`
-(case-insensitive). `--ui` / `--webui` can override `LLAMA_ARG_UI=false`.
-Unsupported `LLAMA_ARG_*` names produce a warning without printing their values.
-Unsupported API-key/TLS variable names fail startup rather than silently leaving
-authentication or native TLS unconfigured. Empty keys and empty/unreadable key
-files also fail startup. Unset both key variables and omit both key flags to
-disable authentication.
-
-PowerShell example (the values apply to the current shell and its child processes):
-
-```powershell
-$env:LLAMA_ARG_MODEL = 'C:\models\model.gguf'
-$env:LLAMA_ARG_DEVICE = 'CUDA0'
-$env:LLAMA_ARG_CTX_SIZE = '32768'
-$env:LLAMA_ARG_PORT = '18200'
-$env:LLAMA_ARG_API_KEY_FILE = 'C:\config\kvmem-api-keys.txt'
-.\llama-kvmem-server.exe --ctx-size 65536
-```
-
-Enable `--kvmem-trace` (or `KVMEM_TRACE=1`) to emit the structured startup records described below. Without tracing, normal startup messages and errors remain available.
-
-CUDA GDN output normalization and SiLU gating fuse by default for supported F32,
-128-column graphs, including Qwen35 dense. Unsupported patterns keep the existing
-operators. No GGUF conversion is needed. Set `KVMEM_GDN_OUT_FUSION=0` before
-starting the server to disable this fusion; an unset variable or `1` enables it.
-`KVMEM_GDN_OUT_FUSION_TRACE=1` logs fusion dispatches for diagnostics; leave it
-unset for timing. See the [implementation and measurements](docs/gdn-output-fusion.md).
-
-Startup first validates configuration, model/projector/UI files and incompatible
-settings before loading model weights. `KVMEM_STARTUP requested=...` records the
-requested configuration. After initialization and a successful port bind,
-`KVMEM_STARTUP ready=...` records actual context/batch/thread values, output limits,
-vision/MTP state, authentication status/key count and parameter sources. GPU and
-Flash Attention requests are labeled as requested; llama.cpp's backend logs show
-the actual placement and attention selection. Unlisted sources use defaults;
-inherited batch/thread settings are identified explicitly. No raw key values or
-key-file contents are included. Bind failures identify the address/port and do
-not print a successful listening message.
-
-Run `python scripts/test_server_environment.py --server PATH --output DIR`
-for environment validation; add `--model SMALL_GGUF` for live precedence,
-authentication, inference and startup-summary checks.
-
-The default bind address remains `127.0.0.1`. For LAN access, pass `--host 0.0.0.0 --port 18200`; clients use the host computer's LAN IP. Configure `--api-key` when authentication is needed and allow the port through the host firewall.
-
-## Recommended settings (16 GiB)
-
-Both recipes use a 256K workspace and a bounded GPU KV working set. The listings below match `scripts/start-iq3.sh` / `start-iq4.sh`: they only pass flags that are not already server defaults. Sampling follows the Qwen3.8-27B card and can be overridden per request; `temperature=0` is greedy.
-
-| | Thinking (these recipes) | Non-thinking |
-|---|---:|---:|
-| temperature | 1.0 | 0.7 |
-| top_p | 0.95 | 0.80 |
-| top_k | 20 | 20 |
-| min_p | 0.0 | 0.0 |
-| presence_penalty | 0.0 | 1.5 |
-| frequency_penalty | 0.0 | 0.0 |
-| repetition_penalty | 1.0 | 1.0 |
-
-```bash
-# Recommended IQ3 recipe; select the downloaded vision projector explicitly.
-MMPROJ=/path/mmproj-Qwen3.8-27B-Q5_K-MIX.gguf scripts/start-iq3.sh
-
-# Preview the recommended configuration.
-MODEL=/path/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf \
-  MMPROJ=/path/mmproj-Qwen3.8-27B-Q5_K-MIX.gguf scripts/start-iq3.sh --dry-run
-```
-
-GPU selection honors `CUDA_VISIBLE_DEVICES`; otherwise it chooses a 5060 Ti or the only GPU. Ambiguous multi-GPU setups require an explicit selection. `MODEL`, `MMPROJ`, `MMPROJ_DEVICE`, `HOST` and `PORT` can override recipe defaults. MTP3 and ReplaySSM are server defaults; override with `SPEC_DRAFT_N_MAX` and `KVMEM_MTP_STATE` if needed. CUDA libraries come from the build directory, caller environment or the toolkit recorded during compilation; use `CUDA_HOME` or `LD_LIBRARY_PATH` for a custom installation. An existing matching service is reused; switching configuration requires `--restart`, which only stops this project's server.
-
-### llama.cpp-compatible KV cache flags
-
-Both `llama-kvmem-server` and `llama-kvmem-cli` accept llama.cpp's main-model
-KV cache flags. These are equivalent ways to select Q8 K and V:
-
-```text
--ctk q8_0 -ctv q8_0
---cache-type-k q8_0 --cache-type-v q8_0
---kv-dtype q8_0
-```
-
-For the IQ4 recipe, use `-ctk q5_0 -ctv q5_0`. `--kv-dtype` remains a shorthand
-that sets both types. Arguments apply from left to right; the last assignment
-to each component wins. Setting only `-ctk` does not change V (both default to
-`q8_0`), so specify both when changing precision.
-
-Supported types are `f16`, `f32`, `q8_0`, `q5_0` and `q4_0`.
-K and V may independently select `q8_0`, `q5_0` or `q4_0`: all nine
-quantized pairs are accepted. Float/quantized pairs such as `q8_0/f16` remain
-rejected before model loading. Models that require shared K/V types still
-cannot use mixed precision; execution also depends on backend kernel support.
-
-GPU validation covers the common `q8_0/q8_0`, `q5_0/q5_0`, `q4_0/q4_0`
-pairs and mixed **`q8_0/q4_0`**. Q8/Q4 additionally passed cache save/restore,
-MTP replay and long-context checks on CUDA. The other five mixed quantized
-pairs are enabled with argument-parsing checks only; they have not received
-full inference, quality or performance validation. ROCm/Vulkan combinations
-have not been validated here.
-
-```text
-llama-kvmem-server -m model.gguf -ctk q8_0 -ctv q4_0
-```
-
-The Linux recipes accept `--cache-type-k q8_0 --cache-type-v q4_0`;
-in the updated Windows rc3 runtime scripts, edit `-ctk q8_0 -ctv q4_0`
-directly in the script. The older source launcher also accepts
-`-CacheTypeK q8_0 -CacheTypeV q4_0`. Existing recipe defaults are unchanged.
-
-Flag compatibility does not imply support for every llama.cpp cache type or
-mixed K/V combination. These flags affect the main model; MTP cache precision
-is configured separately with `--spec-kv-dtype`. The server and recipes default
-to `f16`; the CLI inherits the main K/V types unless overridden. Inherited
-mixed K/V types are preserved independently; an explicit `--spec-kv-dtype`
-sets both draft types together.
-
-### Thinking and chat templates
-
-The launchers accept optional template settings, using llama.cpp's native Jinja renderer:
-
-```bash
-scripts/start-iq3.sh --reasoning-effort low
-scripts/start-iq4.sh --chat-template-file /path/custom.jinja \
-  --chat-template-kwargs '{"enable_thinking":true}'
-```
-
-Add `--restart` to change an existing service. Inline Jinja is accepted through `--chat-template`; Jinja is always enabled (`--jinja` is also accepted).
-
-Requests to `/v1/chat/completions` can override the defaults:
-
-```json
-{
-  "messages": [{"role": "user", "content": "What is 19 × 23?"}],
-  "reasoning_effort": "low",
-  "chat_template_kwargs": {"enable_thinking": true},
-  "reasoning_budget_tokens": 128,
-  "max_tokens": 512
-}
-```
-
-In the current GSQ 27B template, `low` and `xhigh` inject instructions for brief or careful reasoning; `medium` adds neither instruction. The template defaults to `xhigh`. These are prompt preferences: `reasoning_budget_tokens` controls the thinking budget, while `max_tokens` limits the whole output. Other models may support different effort levels.
-
-`reasoning_effort: "none"` disables thinking; `"default"` removes the effort override and uses the template's default. A positive effort does not turn thinking back on if it is disabled. Request kwargs override launcher defaults, and top-level `reasoning_effort` overrides the value in kwargs. For `enable_thinking`, kwargs take precedence over the top-level field; use JSON booleans, not strings. Template changes reuse the common rendered prefix where possible; changing instructions near the start of the history can require processing that history again.
-
-### IQ3 27B — text + vision, with MTP
-
-`scripts/start-iq3.sh`. ISTA GGUF **as published** (MTP head not requantized). **Main KV q8_0**, MTP KV F16.
-
-- Text: [ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) → `Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf` (use the `-mtp` file)
-- Vision: [HermiHg/Qwen3.8-27B-mmproj-Q5_K-MIX-GGUF](https://huggingface.co/HermiHg/Qwen3.8-27B-mmproj-Q5_K-MIX-GGUF) → `mmproj-Qwen3.8-27B-Q5_K-MIX.gguf` (already quantized; no local conversion).
-
-Pass the downloaded projector explicitly with `MMPROJ=/path/mmproj-Qwen3.8-27B-Q5_K-MIX.gguf` for the Linux launcher, `-Mmproj` for the Windows launcher, or `--mmproj` for the server. The historical performance results below used the original Q8 projector.
-
-```text
--m Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf
---mmproj mmproj-Qwen3.8-27B-Q5_K-MIX.gguf --no-mmproj-offload --image-max-tokens 512
--c 262144 -n 16384
---kvmem-budget 36864 --kvmem-gen-reserve 16384
---kv-dtype q8_0
---spec-type draft-mtp
---enable-thinking --reasoning-budget 4096
-```
-
-IQ3 now defaults to CPU vision (`--no-mmproj-offload`) to leave more GPU memory for inference. Vision remains available. To explicitly use GPU vision, set `MMPROJ_DEVICE=gpu` on Linux/WSL; in the updated Windows rc3 runtime script, replace `--no-mmproj-offload` with `--mmproj-offload`. Historical performance tables below retain their original projector placement.
-
-### IQ4 27B — optional experimental comparison
-
-**IQ3 is the primary recommended model and download for this release.** IQ4 is
-retained only as an optional test configuration and in the historical benchmark
-tables below. It uses a separately prepared MTP-Q4_0 main model, q5_0 main KV,
-budget 32768 and generation reserve 12288.
-The existing IQ4 launchers remain available to testers who already have the
-required files; IQ4 is not part of the primary download/setup instructions.
-
-### 5060 Ti results
-
-**Test hardware:** RTX 5060 Ti 16 GiB, Intel Core Ultra 7 255H, 32 GiB RAM. Ubuntu 22.04.5 on WSL2 exposes 16 logical CPUs and 19.53 GiB RAM.
-
-Both tasks use MTP3 with ReplaySSM and thinking with a 128-token budget and at most 512 output tokens per request. That is the speed-test setting; the start scripts default to `--reasoning-budget 4096`. IQ3 uses GPU Q8_0 vision; IQ4 uses CPU BF16 vision. RAM is runtime process RSS, excluding loading; VRAM is whole-GPU usage.
-
-Task 1: ~12K text, then one image, then code generation. One warmup run precedes two measured runs. This test uses `--image-max-tokens 1024`; measured repeats reuse cached image embeddings. The recipes retain a 512-token image limit.
-
-| Metric | IQ3 | IQ4 |
-|---|---:|---:|
-| Prefill — initial computation | 574.49 token/s | 595.60 token/s |
-| Prefill — overall | 544.65 token/s | 505.52 token/s |
-| First image encode (warmup) | **0.41 s** | **21.79 s** |
-| Aggregate decode | **38.55 token/s** | **44.30 token/s** |
-| Image decode | 38.64 token/s | 45.83 token/s |
-| Code decode (512 tokens) | 39.88 token/s | 44.35 token/s |
-| MTP acceptance | 70.74% | 80.85% |
-| Runtime host RAM peak | **4308.21 MiB** | **4846.82 MiB** |
-| VRAM peak | **15591.10 MiB** | **15445.10 MiB** |
-| Minimum free VRAM | 460.90 MiB | 606.90 MiB |
-
-Task 2: 32 tool-result rounds plus a base request, reaching **262058 / 262144 tokens** including generation. Both recipes receive identical requests; projectors stay loaded, but no images are sent.
-
-| Metric | IQ3 | IQ4 |
-|---|---:|---:|
-| Prefill — initial computation | 437.13 token/s | 463.18 token/s |
-| Prefill — overall | 242.06 token/s | 253.41 token/s |
-| Aggregate tool-round decode | 31.74 token/s | 33.31 token/s |
-| Code decode (512 tokens) | 30.53 token/s | 38.15 token/s |
-| MTP acceptance | 64.70% | 67.08% |
-| Runtime host RAM peak | **13483.52 MiB** | **11244.75 MiB** |
-| VRAM peak | **15617.10 MiB** | **15591.69 MiB** |
-| Minimum free VRAM | 434.90 MiB | 460.31 MiB |
-
-Initial computation measures the first processing of new input. Overall includes any repeated processing, cache management and image encoding. Both rates use **total new input divided by the corresponding total time across the task**, counting visual rows as input positions. Decode includes thinking tokens. Code decode refers to the final request.
-
-[Full results and benchmark commands](docs/recommended-config-performance.md). Summarize saved logs with `python3 scripts/summarize_canary.py <artifact-directory>`.
-
-### Historical configuration comparison
-
-| | IQ3 | IQ4 |
+| 变量 | 作用 | 不设置时 |
 |---|---|---|
-| Images | GPU vision | CPU vision |
-| Decode (Task 1 / Task 2) | ~39 / ~32 token/s | ~44 / ~33 token/s |
-| GPU KV window | 36K retrieve / 16K generate | 32K / 12K |
-| Main KV | q8_0 | q5_0 |
-| MTP weights | Official ISTA `-mtp` | Local Q4_0 requant of Unsloth |
-| Runtime host RAM (Task 1 / Task 2) | 4308.21 / 13483.52 MiB RSS | 4846.82 / 11244.75 MiB RSS |
+| `GGML_CUDA_FA_MMA_Q4_0_MAX_Q` | 一批不超过这个数的 token 才走直读 q4_0 的新内核（启动脚本设 8） | 不限批次大小；设成 0 就关掉新内核 |
+| `LLAMA_KV_HYBRID_KEEP` | 混合缓存：主模型留在显存里的最新位置数 | 不启用混合缓存，行为和原版一样 |
+| `LLAMA_KV_HYBRID_DRAFT_KEEP` | 混合缓存：草稿模型留在显存里的最新位置数 | 同上 |
+| `LLAMA_KV_HOST_LAYERS` | 把最后 N 层注意力的 KV 放进系统内存（静态按层卸载） | 见下 |
 
-**Use IQ3 for the recommended setup.** IQ4 is retained only as an optional experimental comparison; the figures above are historical Linux/WSL2 measurements.
+`LLAMA_KV_HOST_LAYERS=N` 是做混合缓存之前的第一个尝试。它在每个历史长度上都比混合缓存慢，启动脚本不用它，留作排查问题时的对照。
 
-### Server logging
+草稿长度和接受阈值（`--spec-draft-p-min`）是服务端的命令行参数，启动脚本分别设成 5 和 0.3。要改的话，经 `KVMEM_EXTRA` 传。
 
-The server uses llama.cpp's timestamped logger. Normal output shows startup,
-prompt processing, generation progress and a final timing summary. Prompt rates
-exclude cached tokens; replay work remains included in elapsed prefill time.
-Warnings and errors remain visible without enabling KVMem diagnostics.
+## 速度对比
 
-- `-lv N`, `--verbosity N`, `--log-verbosity N`: `0` silent, `1` errors,
-  `2` warnings, `3` normal output (default), `4` llama.cpp trace, `5` debug.
-  Argument validation errors are always printed.
-- `--kvmem-trace` or `KVMEM_TRACE=1`: additionally emit the raw `KVMEM_*`
-  diagnostic records on stderr, preserving their benchmark/script format.
-  This switch is independent of `--verbosity`.
-- `--no-kvmem-trace`: override the environment and disable those diagnostics.
-  An unset, empty or `0` environment value also disables them.
+### 测试条件
 
-Scripts that parse KVMem records must explicitly set `KVMEM_TRACE=1`.
-The existing `KVMEM_PERF=1` performance counters remain independently available;
-they do not require full tracing. Tracing adds overhead, so compare benchmark
-results using the same diagnostic settings.
-For a detailed bug report, use `--verbosity 4 --kvmem-trace` and capture both
-stdout and stderr. This logging integration adapts the diagnostic gate and
-progress-reporting approach from [PR #9](https://github.com/kvmem/kvmem-llama.cpp/pull/9).
+- 硬件与模型：RTX 4090，Qwen3.8-27B IQ3_S（带 MTP），256K 窗口，K、V 都是 q4_0，视觉头放在 CPU 上。文中的日期均指 2026 年。
+- **decode 速度**：生成阶段实际输出的 token 数，除以生成阶段的耗时。被拒绝的草稿 token 花的时间也算在里面。这就是你在客户端里看到的生成速度。
+- **prefill 速度**：读入提示词（对话历史）的速度。它决定你发完消息多久看到第一个字。
+- prefill 速度只统计从头读入提示词的测试。「100K 逐字复述」那一档复用了前一次的缓存，只新读了 46,479 个 token，所以它的 prefill 速度没有列进表。decode 速度不受这件事影响：解码的时候，整段历史都在。
+- 历史长度取 11K / 54K / 100K / 184K / 241K token。输出分两类：逐字复述，和带思考的翻译。
+- 表里有三个程序：
+  - **原版默认**：原版程序，草稿长度用原版出厂的 3。11 月 26 日测。
+  - **上一版**：本分支 12 月 1 日之前的构建，没有公开发布过。它和原版默认只差草稿长度（5）。12 月 1 日测。
+  - **本版**：发布页上的运行包。12 月 1 日晚和 12 月 2 日测。「本机编译」是同一份源码在本机编出来的程序，12 月 1 日测。
+- 24 GB 配置下的三个程序，都是把整个窗口开在显存里的配置。
+- 每一档测了一到两次。同一台机器、同一个配置，隔几个小时再测，速度会有 10% 到 20% 的出入。所以提升的百分比请当作量级来看，原始值都列在表里。
+- 百分比按表里的原始值计算，保留一位小数。
 
-## APIs
+### decode 速度
 
-- `GET /health`
-- `GET /v1/models`
-- `POST /v1/chat/completions` (sampling, stream, tools, optional images and videos)
-- `POST /v1/responses` and `POST /responses` (OpenAI Responses, non-streaming and SSE streaming). With `--mmproj`, `input_image.image_url` accepts image URLs or Base64 data URLs through the same vision pipeline as Chat Completions. File IDs are not supported. The per-request `detail` value is ignored; image resolution is controlled by the server's image token settings. `scripts/test_responses_sdk.py` exercises both paths through the official OpenAI Python SDK, whose Responses stream parser is stricter than a hand-rolled client.
+单位 tok/s。
 
-No auth or TLS unless an API key is set. Binds `127.0.0.1` by default. To serve
-on the LAN, pass `--host 0.0.0.0` to the server or to the launchers
-(`scripts/start-iq3.sh --host 0.0.0.0`; Windows: `start-iq3.ps1 -ListenHost 0.0.0.0`),
-or set `HOST` / `LLAMA_ARG_HOST` (e.g. `HOST=0.0.0.0 scripts/start-iq3.sh`). Open
-firewall ports for LAN clients. To require a key, pass `--api-key sk-xxx` to the
-server or Linux launchers (`start-iq3.sh --api-key sk-xxx`), or `-ApiKey 'sk-xxx'`
-/ `-ApiKeyFile path` on Windows (mirroring llama-server). Protected routes then
-need `Authorization: Bearer sk-xxx` (or `X-Api-Key: sk-xxx`); `/health`,
-`/v1/health`, OPTIONS requests and mounted UI static assets remain public.
-On Linux, relative `--api-key-file` paths are resolved from the caller's current
-directory and checked for readability before an existing service is stopped.
-Native TLS is not supported. Stream `usage` includes
-`prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`.
+| 配置 | 历史长度 | 输出类型 | 原版默认 | 上一版 | 本版（本机编译） | **本版（发布包）** | 发布包对上一版 |
+|---|---|---|---|---|---|---|---|
+| 24 GB | 11K | 逐字复述 | 121.668 | 133.78 | 135.95 | **142.60** | +6.6% |
+| 24 GB | 54K | 逐字复述 | 94.944 | 106.54 | 127.04 | **152.79** | +43.4% |
+| 24 GB | 100K | 逐字复述 | 78.194 | 未测 | 119.20 | **124.05** | — |
+| 24 GB | 100K | 带思考翻译 | 72.03 [^a] | 80.51 | 116.25 | **141.13** | +75.3% |
+| 24 GB | 184K | 逐字复述 | 59.150 | 未测 | 107.32 | **109.23** | — |
+| 24 GB | 241K | 逐字复述 | 50.331 | 59.06 | 99.34 | **100.35** | +69.9% |
+| 16 GB | 11K | 逐字复述 | — | 未测 | 140.34 | **142.31** | — |
+| 16 GB | 54K | 逐字复述 | — | 未测 | 129.46 | **132.26** | — |
+| 16 GB | 100K | 带思考翻译 | — | 37.8 | 49.29 | **49.29** | +30.4% |
+| 16 GB | 241K | 逐字复述 | — | 19.0 | 20.58 | **20.79** | +9.4% |
 
-### Video input
+[^a]: 这一格的条件和其他格不一样：11 月 26 日下午测的，草稿长度 3，并且开着当时试作的向量核开关。纯原版默认的带思考档，当天没有单独测。
 
-Video input requires a matching vision projector (`--mmproj`), a server built
-with `MTMD_VIDEO=ON` and `LLAMA_SUBPROCESS=ON` (both default to `ON`), and
-**ffmpeg and ffprobe on the server's PATH**. Check `ffmpeg -version` and
-`ffprobe -version` in the environment that launches the server. On Windows,
-add the directory containing both executables to PATH and restart the server
-after changing it. This feature is available in current source builds;
-the older v0.16.0-rc3 binaries predate it.
+184K 历史、带思考翻译那一档，发布包是 106.63 tok/s，原版没有同条件的数据。
 
-In Chat Completions, send a content item with `"type": "video_url"` and
-`"video_url": {"url": "data:video/mp4;base64,..."}` (or a video URL).
-`GET /props` reports `modalities.video` from the build and loaded projector;
-it does not check whether ffmpeg and ffprobe are installed.
+发布包对原版默认（24 GB 各档）：+17.2% / +60.9% / +58.6% / +95.9% [^a] / +84.7% / +99.4%。
 
-`--video-fps 2` samples at 2 FPS by default. Zero or a negative finite value
-uses the native frame rate, which can greatly increase prompt size; `NaN`
-and infinity are rejected. Longer clips, higher sampling rates and higher
-frame resolution generally need more prompt tokens. Use `--image-max-tokens`
-to limit frame resolution; the exact token count also depends on the model's
-video processing. Start with a low FPS and `--image-max-tokens 512`, as in
-the recommended recipes, then check `usage.prompt_tokens` before raising
-either setting. The full conversation and output must fit the logical
-context (`-c`). Media groups (which can include adjacent frames) must fit
-the GPU working set (`--kvmem-budget`) alongside the sink tokens;
-generation space is allocated separately with `--kvmem-gen-reserve`.
+怎么看 24 GB 那一段：
 
-## Documentation
+- **本版相对原版的全部收益**，是「原版默认」到「本版」这一整段。其中「原版默认」到「上一版」那一小段，来自草稿长度 5，原版用户加两个参数就能拿到；「上一版」到「本版」这一段，才是本版代码带来的。
+- **本机编译那一列**，是 12 月 1 日和「上一版」前后两小时背靠背测的，是最干净的一组对比：+1.6% / +19.2% / — / +44.4% / — / +68.2%。发布包那一列测得晚几个小时，54K 和 100K 两档又高了一截。
+- **11K 那档提升很小**。历史短的时候，解量化本来就没多少活可干。
+- **241K 那档**，发布包和本机编译几乎一样（100.35 对 99.34）。这一档已经顶到了缓存读取带宽的上限。
+- 「100K 逐字复述」和「184K」两行的本版数字，来自质量核对那一组测试。那一组没有设 `GGML_CUDA_FA_MMA_Q4_0_MAX_Q`，但解码批次不超过 6 个 token，走的也是新内核。
 
-- [v0.16.0-rc3 milestone](docs/milestones/v0.16.0-rc3.md)
-- [v0.17.0 release notes (English / 中文)](docs/releases/v0.17.0.md)
-- [Modification plan](docs/modification-plan.md)
-- [Architecture](docs/architecture.md)
-- [Patch replay](patches/README.md)
-- [Recommended 16 GiB performance](docs/recommended-config-performance.md)
-- [256K tool benchmark](docs/long-context-benchmark-2026-09-14.md)
-- [Query replay](docs/query-replay-implementation-report-2026-09-14.md)
-- [Multi-conversation KV cache](docs/multi-conversation-kv-cache.md)
-- [Multimodal usage](docs/multimodal-implementation-report-2026-09-14.md)
-- Native Qwen engine: [kvmem/kvmem-qw3](https://github.com/kvmem/kvmem-qw3)
+16 GB 那一段：
 
-## Project layout
+- 上一版的两个数字是 11 月 30 日测的，和本版隔了一两天。
+- 和 24 GB 配置比：11K 时一样快。100K 时是它的 34.9%，241K 时是它的 20.7%。慢下来是因为较早的缓存要从系统内存经 PCIe 读。
+- 原版默认在 16 GB 上没有可比的数字，所以表里是 —：它的窗口只有 131K token，184K 和 241K 的对话里，要查的资料根本不在窗口里。
 
-```
-kvmem/            Host KVMem library (no llama.cpp includes)
-src/adapter/      llama_memory_i wrapper
-tools/            llama-kvmem-cli, llama-kvmem-server, vision helpers
-scripts/          backend builds, GPU bind, start helpers
-patches/          Diffs against the llama.cpp pin
-docs/             Architecture, milestones, multimodal
-backends/llamacpp/        Vendored llama.cpp with KVMem integration
-backends/ninfer/  Vendored ninfer with KVMem integration
-models/           Local GGUFs (gitignored)
-```
+### 换算成等待时间
 
-## Acknowledgments
+本版发布包，两种配置：
 
-Thanks to **melis** and **redsnow23** from Bilibili for testing the project and providing helpful feedback.
+| 配置 | 历史长度 | prefill 耗时 | 生成耗时 | 合计 |
+|---|---|---|---|---|
+| 24 GB | 11K | 5.5 秒 | 7.1 秒（1017 个 token） | 12.6 秒 |
+| 24 GB | 54K | 24.3 秒 | 6.7 秒（1017 个 token） | 31.0 秒 |
+| 24 GB | 100K，带思考 | 53.2 秒 | 35.8 秒（5050 个 token） | 89.0 秒 |
+| 24 GB | 241K | 216.5 秒 | 10.1 秒（1017 个 token） | 226.6 秒 |
+| 16 GB | 11K | 5.3 秒 | 7.1 秒 | 12.5 秒 |
+| 16 GB | 54K | 29.2 秒 | 7.7 秒 | 36.9 秒 |
+| 16 GB | 100K，带思考 | 67.0 秒 | 102.5 秒 | 169.4 秒 |
+| 16 GB | 241K | 274.9 秒 | 48.9 秒 | 323.9 秒 |
 
-## License
+上一版（24 GB 配置）同样四档的生成时间：7.6 秒、9.5 秒、64.9 秒（5222 个 token）、17.2 秒。100K 那档，上一版生成了 5222 个 token，本版 5050 个。思考部分的长短本来就会变，所以那档只比速度，不比总时间。
 
-Checkpoints are distributed separately and may use different terms. llama.cpp remains under its upstream license. KVMem-qw3 source is Apache-2.0; this port should be treated the same unless a `LICENSE` file is added to this tree.
+### prefill 速度
 
-## Paper and citation
+单位 tok/s。
 
-[KVMem: Virtualizing Million-Token Agent Workspaces on a Consumer GPU](https://arxiv.org/abs/2609.04852)
+| 配置 | 历史长度 | 上一版 | 本版（本机编译） | **本版（发布包）** |
+|---|---|---|---|---|
+| 24 GB | 11K | 2115.03 | 2096.93 | **2042.62** |
+| 24 GB | 54K | 1859.48 | 1848.42 | **2225.60** |
+| 24 GB | 100K，带思考 | 1593.21 | 1578.17 | **1891.45** |
+| 24 GB | 241K | 1107.72 | 1100.69 | **1114.08** |
+| 16 GB | 11K | — | — | **2092.70** |
+| 16 GB | 54K | — | — | **1853.98** |
+| 16 GB | 100K，带思考 | — | — | **1503.55** |
+| 16 GB | 241K | — | — | **877.19** |
 
-Copy the BibTeX entry below and cite it with `\cite{chai2026kvmem}`.
+本版没有改 prefill。证据是本机编译那一列：四档和上一版都只差 1% 以内。发布包在 54K 和 100K 两档高出了约 20%，原因没有查明。同一份源码本机编译的程序在这两档并没有变快，所以更可能是不同时段机器状态不同。
 
-```bibtex
-@misc{chai2026kvmem,
-  title         = {{KVMem}: Virtualizing Million-Token Agent Workspaces on a Consumer {GPU}},
-  author        = {Di Chai and Leye Wang and Zeshen Su and Zhiguo Xia and Zhihang Yu},
-  year          = {2026},
-  eprint        = {2609.04852},
-  archivePrefix = {arXiv},
-  primaryClass  = {cs.LG},
-  url           = {https://arxiv.org/abs/2609.04852}
-}
-```
+原版默认的 prefill 是 11 月 26 日上午测的：11K 2394.112，54K 2163.428，184K 1472.125，241K 1295.726。那天的机器整体偏快，所以这几个数比表里的都高，不能和表里跨日期比。
+
+### 每步生成多少个 token
+
+| 输出类型 | 草稿长度 | 每步接受 | 草稿接受率 |
+|---|---|---|---|
+| 逐字复述 | 5 | 5.98 个 token | 99.1% |
+| 带思考翻译 | 5 | 5.29 个 token | 88.3% |
+| 逐字复述 | 3（原版默认） | 4.00 个 token | 99.7% |
+
+上一版和本版在同一个测试里接受的草稿数完全一样。比如 11K 那档，两者都是 855 个草稿接受 847 个。也就是说吐出来的内容没变，只是每一步走得更快了。
+
+### 质量核对
+
+发布包，24 GB 配置：
+
+| 检查项 | 结果 |
+|---|---|
+| 逐字复述，历史 11K / 54K / 100K / 184K | 四个长度全部逐字一致，53 个数字全对 |
+| 从 100K 历史里复述指定的一行，做 10 次 | 9 次对。没对上的都是第 292 行，原版默认和上一版也是这一行 |
+| 从 184K 历史里的表格查 14 个格子 | 14 个全对 |
+| 184K 历史，带思考的翻译 | 43 个大额数字全对 |
+| 注意力算子的数值测试 | 3,988 个用例全过（本机编译时跑的） |
+
+16 GB 配置上，发布包只跑了 4 个速度测试：11K、54K、241K 三档逐字复述，结果逐字一致；100K 那档的翻译，43 个数字全对。完整的质量核对没有在 16 GB 配置上用发布包重跑过。混合缓存这套配置在 11 月 26 日用当时的程序跑过一遍，结果和全显存相同。
+
+## 已知限制
+
+- 只在一张 RTX 4090 上测过。16 GB 是模拟出来的，不是真正的 16 GB 显卡。
+- 16 GB 配置在历史超过约 65K token 后明显变慢，241K 时只有 20.79 tok/s。PCIe 链路更窄的机器（笔记本、x8 插槽）还会更慢，没有测过。
+- 混合缓存只在单会话下验证过，没有在多会话切换（`--kvmem-conversations`）下跑过。
+- 多卡没有测过。
+- 每一档速度只测了一到两次，数字会随机器状态浮动。
+- 发布包没有网页界面。
+- 基于 v0.18.0，不含上游之后的新功能。
+
+## 更多文档
+
+- [调查与方案文档](https://github.com/deYangar/kvmem/blob/v0.18.1-16g24g/docs/long-context-vram-16g-24g-plan-20261130.md)：每个数字的来源、显存怎么算、试过哪些路。
+- [发布说明](https://github.com/deYangar/kvmem/releases/tag/v0.18.1-16g24g)：下载、校验文件、发布包的实机复验结果。
+- [上游 KVMem](https://github.com/kvmem/kvmem)：KVMem 的工作原理和原版的全部参数。
